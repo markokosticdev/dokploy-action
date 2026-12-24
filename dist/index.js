@@ -31184,14 +31184,7 @@ async function waitForServiceRollout(options) {
         }
         const requireProgress = options.requireProgress ?? true;
         const firstDeploy = !options.previous.snapshotFailed && snapshot === void 0 && !hadRunningTasks(options.previous, service.name, options.appName);
-        if (requireProgress && !hasObservedProgress(
-          tracker,
-          inspect,
-          options.expectedImage,
-          checkImage,
-          firstDeploy,
-          Boolean(options.previous.snapshotFailed)
-        )) {
+        if (requireProgress && !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage, firstDeploy)) {
           allStable = false;
           continue;
         }
@@ -31371,14 +31364,11 @@ async function assertExpectedImage(client, expectedImage, appName, serverId, des
   }
   return { ready: true };
 }
-function hasObservedProgress(tracker, inspect, expectedImage, checkImage, firstDeploy, snapshotFailed) {
+function hasObservedProgress(tracker, inspect, expectedImage, checkImage, firstDeploy) {
   if (firstDeploy) {
     return true;
   }
   if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange || tracker.sawStateChange) {
-    return true;
-  }
-  if (snapshotFailed && ((inspect.updateState ?? "completed").toLowerCase() === "completed" || !inspect.updateState)) {
     return true;
   }
   if (checkImage && expectedImage && digestOf(expectedImage) && inspect.image && imageMatches(inspect.image, expectedImage)) {

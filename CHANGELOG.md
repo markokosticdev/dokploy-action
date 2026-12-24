@@ -1,9 +1,13 @@
 # Changelog
 
+## 1.0.6
+
+- Keep the Swarm progress requirement after a failed snapshot. An unchanged completed service times out unless the same-digest healthy exception applies.
+
 ## 1.0.5
 
 - Count a first deploy only when the successful snapshot saw no running tasks for that service.
-- Retry transient pre-deploy snapshot failures and allow a finished rollout to succeed after a failed snapshot.
+- Retry transient pre-deploy snapshot failures before giving up.
 
 ## 1.0.4
 

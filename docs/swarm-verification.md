@@ -32,7 +32,7 @@ Missing services are polled until the shared deadline.
 - Stability requires observed progress: a version bump, an `updating` state, or an image change. The exception is a same-digest redeploy that already matches `expected-image` and is healthy.
 - A successful pre-deploy snapshot with no record for a service treats that service later appearing healthy as observed progress only when the snapshot also saw no running tasks for that service.
 - If pre-deploy tasks already existed, a missing service inspect is not a first deploy and cannot pass an unchanged completed service.
-- The pre-deploy snapshot is retried on transient errors. If it still fails, Swarm wait does not freeze the first completed inspect as the only baseline, so a rollout that finished during deploy wait can still succeed.
+- The pre-deploy snapshot is retried on transient errors. If it still fails, a completed service passes only after observed progress (`updating`, version, image, or state change) or the same-digest healthy exception. An unchanged completed service times out.
 - Service verification accepts a `docker.getConfig` payload only when it has Swarm service fields (`Spec`, `UpdateStatus`, or `Version`). Container inspect `Config.Image` and image IDs are not used.
 
 ## Task verification

@@ -416,14 +416,7 @@ async function waitForServiceRollout(options: {
           !hadRunningTasks(options.previous, service.name, options.appName);
         if (
           requireProgress &&
-          !hasObservedProgress(
-            tracker,
-            inspect,
-            options.expectedImage,
-            checkImage,
-            firstDeploy,
-            Boolean(options.previous.snapshotFailed),
-          )
+          !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage, firstDeploy)
         ) {
           allStable = false;
           continue;
@@ -660,15 +653,11 @@ function hasObservedProgress(
   expectedImage: string | undefined,
   checkImage: boolean,
   firstDeploy: boolean,
-  snapshotFailed: boolean,
 ): boolean {
   if (firstDeploy) {
     return true;
   }
   if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange || tracker.sawStateChange) {
-    return true;
-  }
-  if (snapshotFailed && ((inspect.updateState ?? "completed").toLowerCase() === "completed" || !inspect.updateState)) {
     return true;
   }
   if (

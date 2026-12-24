@@ -59,6 +59,8 @@ Sub-action aliases:
 | `protected-compose-ids` | | Denylist of compose IDs |
 | `protected-app-names` | | Denylist of app names |
 | `verify-swarm-rollout` | `false` | Verify Swarm tasks after compose deploy |
+| `output-json` | `true` | Emit the redacted `result` output |
+| `comment-marker` | `dokploy-action:<action>` | Pull request comment upsert marker |
 | `comment-on-pr` | `false` | Upsert a pull request comment |
 
 Full operation reference: [docs/operations.md](docs/operations.md).
@@ -95,7 +97,7 @@ npm run build
 npm test
 ```
 
-`dist/index.js` is committed. CI rebuilds it and fails if the committed bundle is stale.
+`dist/index.js` and `dist/index.js.map` are committed. CI rebuilds them and fails if the committed bundle is stale.
 
 ## License
 

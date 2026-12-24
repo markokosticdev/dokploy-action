@@ -26,6 +26,14 @@ export function success(partial: Omit<OperationResult, "status"> & { status?: Op
   };
 }
 
+export function skipped(message: string, result: unknown = {}): OperationResult {
+  return {
+    status: "skipped",
+    result,
+    message,
+  };
+}
+
 export function dryRunResult(action: string, planned: unknown): OperationResult {
   return {
     status: "dry-run",
@@ -36,6 +44,10 @@ export function dryRunResult(action: string, planned: unknown): OperationResult 
 
 export function timeoutMs(inputs: ActionInputs): number {
   return inputs.waitTimeout * 1000;
+}
+
+export function healthTimeoutMs(inputs: ActionInputs): number {
+  return inputs.healthTimeout * 1000;
 }
 
 export function pollMs(inputs: ActionInputs): number {

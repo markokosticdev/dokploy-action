@@ -56,7 +56,7 @@ export async function run(): Promise<OperationResult> {
     target,
   });
 
-  await writeOutputs(result, secrets, inputs.outputJson);
+  writeOutputs(result, secrets, inputs.outputJson);
   await writeSummary(inputs, result, secrets);
   await upsertPullRequestComment(inputs, result, secrets);
 

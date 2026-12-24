@@ -11,6 +11,10 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compute preview expiry
+        id: expiry
+        run: echo "expires_at=$(date -u -d '+72 hours' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: markokosticdev/dokploy-action/compose/ensure@v1
         with:
           dokploy-url: ${{ vars.DOKPLOY_URL }}
@@ -19,21 +23,19 @@ jobs:
           environment-name: preview
           compose-name: preview-${{ github.event.pull_request.number }}
           compose-type: stack
-          source-type: raw
-          compose-file: |
-            services:
-              web:
-                image: ghcr.io/example/web:pr
-      - uses: markokosticdev/dokploy-action@v1
-        with:
-          action: compose-set-env
-          dokploy-url: ${{ vars.DOKPLOY_URL }}
-          api-key: ${{ secrets.DOKPLOY_API_KEY }}
-          project-name: platform
-          environment-name: preview
-          compose-name: preview-${{ github.event.pull_request.number }}
-          env: |
-            EPHEMERAL_EXPIRES_AT=${{ github.event.pull_request.updated_at }}
+          source-type: github
+          owner: example-org
+          repository: example-app
+          github-id: ${{ vars.DOKPLOY_GITHUB_ID }}
+          branch: ${{ github.head_ref }}
+          compose-path: ./docker-compose.yml
+          auto-deploy: false
+          pull-images: true
+          description: |
+            kind=preview
+            branch=${{ github.head_ref }}
+            expiresAt=${{ steps.expiry.outputs.expires_at }}
+          description-match: branch=${{ github.head_ref }}
       - uses: markokosticdev/dokploy-action/compose/deploy@v1
         with:
           dokploy-url: ${{ vars.DOKPLOY_URL }}
@@ -41,6 +43,7 @@ jobs:
           project-name: platform
           environment-name: preview
           compose-name: preview-${{ github.event.pull_request.number }}
+          description-match: branch=${{ github.head_ref }}
           verify-swarm-rollout: true
           comment-on-pr: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -56,6 +59,9 @@ jobs:
           project-name: platform
           environment-name: preview
           compose-name: preview-${{ github.event.pull_request.number }}
+          description-match: branch=${{ github.head_ref }}
+          down-before-delete: true
+          ignore-missing: true
           confirm-destroy: true
 
   cleanup:
@@ -69,6 +75,8 @@ jobs:
           project-name: platform
           environment-name: preview
           ephemeral-prefix: preview-
-          ttl-hours: 72
+          description-match: kind=preview
+          skip-without-expiry: true
+          down-before-delete: true
           confirm-destroy: true
           protected-app-names: web,payments

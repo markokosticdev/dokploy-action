@@ -38,6 +38,19 @@ describe("Dokploy env rendering", () => {
     ]);
   });
 
+  it("keeps existing keys in merge-keep-existing-keys mode", () => {
+    const merged = mergeEnv({
+      current: "A=1\nB=2",
+      incoming: "B=3\nC=4",
+      mode: "merge-keep-existing-keys",
+    });
+    expect(parseEnv(merged)).toEqual([
+      { key: "A", value: "1" },
+      { key: "B", value: "2" },
+      { key: "C", value: "4" },
+    ]);
+  });
+
   it("merges and deletes keys", () => {
     const merged = mergeEnv({
       current: "A=1\nB=2",

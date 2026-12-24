@@ -122,6 +122,7 @@ async function verifyRollout(ctx: OperationContext): Promise<OperationResult> {
     serverId: ctx.inputs.serverId ?? ctx.target.serverId,
     previous: { containers: [], taskIds: [] },
     expectedImage: ctx.inputs.expectedImage,
+    swarmServices: ctx.inputs.swarmServices,
     stableSeconds: ctx.inputs.rolloutStableSeconds,
     timeoutMs: timeoutMs(ctx.inputs),
     pollIntervalMs: pollMs(ctx.inputs),

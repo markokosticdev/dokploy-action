@@ -108,15 +108,15 @@ inputs:
     required: false
     default: false
   comment-marker:
-    description: HTML marker used to upsert the pull request comment
+    description: Marker used to upsert the pull request comment. Defaults to dokploy-action:<action>
     required: false
-    default: '<!-- dokploy-action -->'
   github-token:
     description: GitHub token used for pull request comments
     required: false
   output-json:
-    description: Optional file path for the redacted JSON result
+    description: Emit the redacted JSON result output
     required: false
+    default: true
   fail-on-error:
     description: Fail the step when status is failed, timeout, or rolled-back
     required: false
@@ -134,11 +134,21 @@ inputs:
     required: false
     default: 30
   expected-image:
-    description: Expected container image after Swarm rollout
+    description: Expected container image after Swarm rollout. Compared exactly or by digest
+    required: false
+  swarm-services:
+    description: Comma-separated Swarm services to verify, optionally as name:replicas
     required: false
   health-url:
     description: Optional HTTP URL polled after deploy
     required: false
+  health-timeout:
+    description: Health check timeout in seconds. Defaults to wait-timeout
+    required: false
+  health-expected-status:
+    description: Expected HTTP status for health-url
+    required: false
+    default: 200
   redeploy:
     description: Use the redeploy endpoint instead of deploy
     required: false
@@ -150,7 +160,7 @@ inputs:
   delete-volumes:
     description: Delete volumes when destroying a compose service
     required: false
-    default: false
+    default: true
   title:
     description: Deployment title
     required: false
@@ -164,11 +174,11 @@ inputs:
     description: Environment variables as a JSON object
     required: false
   env-merge-mode:
-    description: replace, merge, or delete
+    description: replace, merge, merge-keep-existing-keys, or delete
     required: false
     default: merge
   env-delete-keys:
-    description: Keys to delete when env-merge-mode is merge or delete
+    description: Keys to delete when env-merge-mode is merge, merge-keep-existing-keys, or delete
     required: false
   create-env-file:
     description: Ask Dokploy to write a .env file
@@ -192,7 +202,13 @@ inputs:
     description: Compose service name for domains, logs, or commands
     required: false
   container-id:
-    description: Container ID for compose-logs
+    description: Optional container ID for compose-logs. Resolved from service-name when omitted
+    required: false
+  container-name-pattern:
+    description: Regex or substring used to select a container for compose-logs
+    required: false
+  log-file:
+    description: Optional file path for fetched compose logs
     required: false
   tail:
     description: Number of log lines to fetch
@@ -220,7 +236,7 @@ inputs:
     description: Destination environment ID for move operations
     required: false
   ttl-hours:
-    description: Lifetime in hours for ephemeral compose cleanup
+    description: Suggested preview lifetime in hours. Cleanup uses description expiresAt, not createdAt plus TTL
     required: false
     default: 72
   ephemeral-prefix:
@@ -228,9 +244,44 @@ inputs:
     required: false
     default: preview-
   expires-at-key:
-    description: Env key containing an ISO expiry timestamp
+    description: Env key containing an ISO expiry timestamp when description expiresAt is absent
     required: false
     default: EPHEMERAL_EXPIRES_AT
+  skip-without-expiry:
+    description: Skip ephemeral stacks that have no expiresAt metadata
+    required: false
+    default: true
+  match-by:
+    description: Compose lookup mode: name, app-name, or name-or-app-name
+    required: false
+    default: name-or-app-name
+  match-suffix-pattern:
+    description: Regex for the Dokploy random appName suffix
+    required: false
+    default: '-[A-Za-z0-9]{6}$'
+  description-match:
+    description: Description filter such as branch=feature or a substring
+    required: false
+  down-before-delete:
+    description: Run a down command before deleting a compose stack
+    required: false
+    default: false
+  down-command:
+    description: Command used when down-before-delete is true
+    required: false
+  restore-command:
+    description: Command restored after down-before-delete or compose-run-command
+    required: false
+  ignore-missing:
+    description: Skip compose-destroy when the target is missing
+    required: false
+    default: false
+  auto-deploy:
+    description: Persist compose autoDeploy
+    required: false
+  pull-images:
+    description: Persist compose pullImages
+    required: false
   db-name:
     description: Database name inside postgres/mysql/mariadb
     required: false

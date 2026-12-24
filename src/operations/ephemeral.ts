@@ -1,17 +1,19 @@
 import { envToMap } from "../env/parse.js";
 import { assertNotProtected } from "../guards/index.js";
 import type { ComposeRecord, OperationResult, ProjectRecord } from "../types.js";
-import { hoursToMs, parseTimestamp } from "../util/time.js";
+import { matchesDescriptionFilter, parseDescriptionMetadata } from "../util/description.js";
+import { parseTimestamp } from "../util/time.js";
 import type { OperationContext } from "./context.js";
 import { success } from "./context.js";
+import { runDownBeforeDelete } from "./down.js";
 import { mutate } from "./helpers.js";
 
 export async function runEphemeralCleanup(ctx: OperationContext): Promise<OperationResult> {
   const prefix = ctx.inputs.ephemeralPrefix;
-  const ttlMs = hoursToMs(ctx.inputs.ttlHours);
   const now = ctx.clock.now();
   const candidates = await findEphemeralCompose(ctx, prefix);
   const expired: ComposeRecord[] = [];
+  let skippedWithoutExpiry = 0;
 
   for (const compose of candidates) {
     assertNotProtected(ctx.inputs, {
@@ -19,7 +21,20 @@ export async function runEphemeralCleanup(ctx: OperationContext): Promise<Operat
       appName: compose.appName,
       name: compose.name,
     });
-    if (isExpired(compose, ctx.inputs.expiresAtKey, ttlMs, now)) {
+    if (!matchesDescriptionFilter(compose.description, ctx.inputs.descriptionMatch)) {
+      continue;
+    }
+    const expiry = resolveExpiry(compose, ctx.inputs.expiresAtKey);
+    if (expiry === undefined) {
+      skippedWithoutExpiry += 1;
+      ctx.log.debug(
+        ctx.inputs.skipWithoutExpiry
+          ? `Skipping ${compose.composeId}: missing expiresAt metadata`
+          : `Skipping ${compose.composeId}: missing expiresAt metadata; createdAt TTL is not used`,
+      );
+      continue;
+    }
+    if (expiry <= now) {
       expired.push(compose);
     }
   }
@@ -28,12 +43,14 @@ export async function runEphemeralCleanup(ctx: OperationContext): Promise<Operat
     ctx,
     {
       prefix,
-      ttlHours: ctx.inputs.ttlHours,
+      descriptionMatch: ctx.inputs.descriptionMatch,
+      skipWithoutExpiry: ctx.inputs.skipWithoutExpiry,
       expired: expired.map((item) => ({ composeId: item.composeId, name: item.name, appName: item.appName })),
     },
     async () => {
       const deleted: string[] = [];
       for (const compose of expired) {
+        await runDownBeforeDelete(ctx, compose);
         await ctx.client.post("compose.delete", {
           composeId: compose.composeId,
           deleteVolumes: ctx.inputs.deleteVolumes,
@@ -42,7 +59,11 @@ export async function runEphemeralCleanup(ctx: OperationContext): Promise<Operat
       }
       return success({
         resourceType: "compose",
-        result: { deleted, skipped: candidates.length - deleted.length },
+        result: {
+          deleted,
+          skipped: candidates.length - deleted.length,
+          skippedWithoutExpiry,
+        },
         message: `Deleted ${deleted.length} expired ephemeral compose stack(s).`,
       });
     },
@@ -85,27 +106,38 @@ async function findEphemeralCompose(ctx: OperationContext, prefix: string): Prom
     }
   }
 
-  return [...found.values()];
+  const hydrated: ComposeRecord[] = [];
+  for (const compose of found.values()) {
+    if (compose.description !== undefined && compose.env !== undefined) {
+      hydrated.push(compose);
+    } else {
+      hydrated.push(await ctx.client.getCompose(compose.composeId));
+    }
+  }
+  return hydrated;
 }
 
 function matchesPrefix(compose: ComposeRecord, prefix: string): boolean {
   return compose.name.startsWith(prefix) || compose.appName.startsWith(prefix);
 }
 
+export function resolveExpiry(compose: ComposeRecord, expiresAtKey: string): number | undefined {
+  const metadata = parseDescriptionMetadata(compose.description);
+  if (metadata.expiresAt !== undefined) {
+    return metadata.expiresAt;
+  }
+  return parseTimestamp(envToMap(compose.env).get(expiresAtKey));
+}
+
 export function isExpired(
   compose: ComposeRecord,
   expiresAtKey: string,
-  ttlMs: number,
+  _ttlMs: number,
   now: number,
 ): boolean {
-  const env = envToMap(compose.env);
-  const expiresAt = parseTimestamp(env.get(expiresAtKey));
-  if (expiresAt !== undefined) {
-    return expiresAt <= now;
-  }
-  const createdAt = parseTimestamp(compose.createdAt);
-  if (createdAt === undefined) {
+  const expiry = resolveExpiry(compose, expiresAtKey);
+  if (expiry === undefined) {
     return false;
   }
-  return createdAt + ttlMs <= now;
+  return expiry <= now;
 }

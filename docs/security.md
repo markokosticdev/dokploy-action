@@ -23,4 +23,4 @@ Use a Dokploy API key scoped to the projects the workflow must manage. Keep prod
 
 ## Supply chain
 
-Third-party GitHub Actions in this repository are pinned to full commit SHAs. The runtime bundle is committed at `dist/index.js` and verified in CI.
+Third-party GitHub Actions in this repository are pinned to full commit SHAs. The runtime bundle is committed at `dist/index.js` with `dist/index.js.map` and verified in CI.

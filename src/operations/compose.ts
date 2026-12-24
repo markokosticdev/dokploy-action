@@ -1,13 +1,16 @@
+import { writeFile } from "node:fs/promises";
 import { mergeEnv } from "../env/merge.js";
 import { asId } from "../util/id.js";
 import { ActionError } from "../errors.js";
 import { resolveCompose, requireValue } from "../resolve/index.js";
 import type { ComposeRecord, OperationResult } from "../types.js";
+import { asArray, isRecord, stringField } from "../util/json.js";
 import { waitForNewDeployment, deploymentIds } from "../wait/deployment.js";
 import { waitForHealthUrl } from "../wait/health.js";
 import { snapshotSwarm, waitForSwarmRollout } from "../wait/swarm.js";
 import type { OperationContext } from "./context.js";
-import { pollMs, success, timeoutMs } from "./context.js";
+import { healthTimeoutMs, pollMs, skipped, success, timeoutMs } from "./context.js";
+import { runDownBeforeDelete } from "./down.js";
 import {
   createdResult,
   guardCompose,
@@ -83,24 +86,55 @@ async function getCompose(ctx: OperationContext): Promise<OperationResult> {
   });
 }
 
+function composeSourceFields(ctx: OperationContext): Record<string, unknown> {
+  const githubSource = Boolean(
+    ctx.inputs.owner || ctx.inputs.repository || ctx.inputs.githubId || ctx.inputs.branch,
+  );
+  return pickDefined({
+    name: ctx.inputs.name ?? ctx.inputs.composeName,
+    appName: ctx.inputs.appName,
+    description: ctx.inputs.description,
+    composeFile: ctx.inputs.composeFile,
+    composeType: ctx.inputs.composeType,
+    sourceType: ctx.inputs.sourceType ?? (ctx.inputs.composeFile ? "raw" : githubSource ? "github" : undefined),
+    composePath: ctx.inputs.composePath,
+    command: ctx.inputs.command,
+    isolatedDeployment: ctx.inputs.isolatedDeployment,
+    owner: ctx.inputs.owner,
+    repository: ctx.inputs.repository,
+    githubId: ctx.inputs.githubId,
+    branch: ctx.inputs.branch,
+    autoDeploy: ctx.inputs.autoDeploy,
+    pullImages: ctx.inputs.pullImages,
+    customGitUrl: ctx.inputs.customGitUrl,
+    serverId: ctx.inputs.serverId ?? ctx.target.serverId,
+  });
+}
+
 async function createCompose(ctx: OperationContext): Promise<OperationResult> {
   const environmentId = requireEnvironmentId(ctx);
   const name = requireValue(ctx.inputs.composeName ?? ctx.inputs.name, "compose-name is required");
   const body = pickDefined({
     environmentId,
+    ...composeSourceFields(ctx),
     name,
-    appName: ctx.inputs.appName,
-    description: ctx.inputs.description,
-    composeType: ctx.inputs.composeType,
-    serverId: ctx.inputs.serverId ?? ctx.target.serverId,
-    composeFile: ctx.inputs.composeFile,
-    sourceType: ctx.inputs.sourceType ?? (ctx.inputs.composeFile ? "raw" : undefined),
     ...payloadObject(ctx),
   });
   return mutate(ctx, body, async () => {
     const created = await ctx.client.post<Record<string, unknown>>("compose.create", body);
     const composeId = asId(created.composeId);
     const appName = typeof created.appName === "string" ? created.appName : ctx.inputs.appName;
+    if (needsComposeUpdate(ctx) || Object.keys(composeSourceFields(ctx)).length > 0) {
+      await ctx.client.post(
+        "compose.update",
+        pickDefined({
+          composeId,
+          ...composeSourceFields(ctx),
+          name,
+          ...payloadObject(ctx),
+        }),
+      );
+    }
     if (ctx.inputs.env || ctx.inputs.envJson) {
       const env = mergeEnv({
         current: "",
@@ -122,12 +156,22 @@ async function ensureCompose(ctx: OperationContext): Promise<OperationResult> {
   const existing = await resolveCompose(ctx.client, ctx.inputs);
   if (existing) {
     guardCompose(ctx, existing);
-    if (ctx.inputs.composeFile || ctx.inputs.env || ctx.inputs.envJson || Object.keys(payloadObject(ctx)).length > 0) {
+    const shouldUpdate =
+      Boolean(ctx.inputs.composeFile) ||
+      Boolean(ctx.inputs.env) ||
+      Boolean(ctx.inputs.envJson) ||
+      needsComposeUpdate(ctx) ||
+      Object.keys(payloadObject(ctx)).length > 0;
+    if (shouldUpdate) {
       ctx.target.composeId = existing.composeId;
       if (ctx.inputs.env || ctx.inputs.envJson) {
         await setComposeEnv(ctx);
       }
-      if (ctx.inputs.composeFile || Object.keys(payloadObject(ctx)).length > 0) {
+      if (
+        ctx.inputs.composeFile ||
+        needsComposeUpdate(ctx) ||
+        Object.keys(payloadObject(ctx)).length > 0
+      ) {
         await updateCompose(ctx);
       }
     }
@@ -142,20 +186,30 @@ async function ensureCompose(ctx: OperationContext): Promise<OperationResult> {
   return createCompose(ctx);
 }
 
+function needsComposeUpdate(ctx: OperationContext): boolean {
+  return Boolean(
+    ctx.inputs.description ||
+      ctx.inputs.composePath ||
+      ctx.inputs.command ||
+      ctx.inputs.sourceType ||
+      ctx.inputs.composeType ||
+      ctx.inputs.owner ||
+      ctx.inputs.repository ||
+      ctx.inputs.githubId ||
+      ctx.inputs.branch ||
+      ctx.inputs.autoDeploy !== undefined ||
+      ctx.inputs.pullImages !== undefined ||
+      ctx.inputs.customGitUrl ||
+      ctx.inputs.isolatedDeployment !== undefined,
+  );
+}
+
 async function updateCompose(ctx: OperationContext): Promise<OperationResult> {
   const compose = await loadCompose(ctx);
   guardCompose(ctx, compose);
   const body = pickDefined({
     composeId: compose.composeId,
-    name: ctx.inputs.name ?? ctx.inputs.composeName,
-    appName: ctx.inputs.appName,
-    description: ctx.inputs.description,
-    composeFile: ctx.inputs.composeFile,
-    composeType: ctx.inputs.composeType,
-    sourceType: ctx.inputs.sourceType,
-    composePath: ctx.inputs.composePath,
-    command: ctx.inputs.command,
-    isolatedDeployment: ctx.inputs.isolatedDeployment,
+    ...composeSourceFields(ctx),
     ...payloadObject(ctx),
   });
   return mutate(ctx, body, async () => {
@@ -230,6 +284,8 @@ export async function deployCompose(ctx: OperationContext): Promise<OperationRes
         pollIntervalMs: pollMs(ctx.inputs),
         clock: ctx.clock,
         fallbackStatus: async () => (await ctx.client.getCompose(compose.composeId)).composeStatus,
+        fallbackSuccess: ["done", "idle"],
+        fallbackFailure: ["error"],
       });
       if (ctx.inputs.verifySwarmRollout) {
         await waitForSwarmRollout({
@@ -238,6 +294,7 @@ export async function deployCompose(ctx: OperationContext): Promise<OperationRes
           serverId: compose.serverId ?? ctx.inputs.serverId,
           previous: swarmBefore ?? { containers: [], taskIds: [] },
           expectedImage: ctx.inputs.expectedImage,
+          swarmServices: ctx.inputs.swarmServices,
           stableSeconds: ctx.inputs.rolloutStableSeconds,
           timeoutMs: timeoutMs(ctx.inputs),
           pollIntervalMs: pollMs(ctx.inputs),
@@ -247,9 +304,10 @@ export async function deployCompose(ctx: OperationContext): Promise<OperationRes
       if (ctx.inputs.healthUrl) {
         await waitForHealthUrl({
           url: ctx.inputs.healthUrl,
-          timeoutMs: timeoutMs(ctx.inputs),
+          timeoutMs: healthTimeoutMs(ctx.inputs),
           pollIntervalMs: pollMs(ctx.inputs),
           clock: ctx.clock,
+          expectedStatus: ctx.inputs.healthExpectedStatus,
           fetchImpl: ctx.fetchImpl,
         });
       }
@@ -277,7 +335,7 @@ async function runComposeCommand(ctx: OperationContext): Promise<OperationResult
   if (ctx.inputs.serviceName) {
     return runComposeServiceCommand(ctx, compose, command);
   }
-  const previousCommand = compose.command ?? "";
+  const previousCommand = ctx.inputs.restoreCommand ?? compose.command ?? "";
   return mutate(ctx, { composeId: compose.composeId, command }, async () => {
     await ctx.client.post("compose.update", { composeId: compose.composeId, command });
     try {
@@ -342,35 +400,147 @@ async function simpleComposeMutation(ctx: OperationContext, procedure: string): 
 }
 
 async function destroyCompose(ctx: OperationContext): Promise<OperationResult> {
-  const compose = await loadCompose(ctx);
+  const compose = await resolveCompose(ctx.client, ctx.inputs);
+  if (!compose) {
+    if (ctx.inputs.ignoreMissing) {
+      return skipped("Compose service not found");
+    }
+    throw new ActionError("Compose service not found");
+  }
+  ctx.target.composeId = compose.composeId;
+  ctx.target.appName = compose.appName;
   guardCompose(ctx, compose);
   const body = { composeId: compose.composeId, deleteVolumes: ctx.inputs.deleteVolumes };
-  return mutate(ctx, body, async () => {
+  return mutate(ctx, { ...body, downBeforeDelete: ctx.inputs.downBeforeDelete }, async () => {
+    await runDownBeforeDelete(ctx, compose);
     await ctx.client.post("compose.delete", body);
     return success({
       resourceType: "compose",
       resourceId: compose.composeId,
       appName: compose.appName,
-      result: { deleted: true },
+      result: { deleted: true, deleteVolumes: ctx.inputs.deleteVolumes },
     });
   });
 }
 
 async function composeLogs(ctx: OperationContext): Promise<OperationResult> {
   const compose = await loadCompose(ctx);
-  const containerId = requireValue(ctx.inputs.containerId, "container-id is required for compose-logs");
-  const logs = await ctx.client.get("compose.readLogs", {
+  const containerId = await resolveLogContainerId(ctx, compose);
+  const logsPayload = await ctx.client.get("compose.readLogs", {
     composeId: compose.composeId,
     containerId,
     tail: ctx.inputs.tail,
     search: ctx.inputs.search,
   });
+  const logs = stringifyLogs(logsPayload);
+  if (ctx.inputs.logFile) {
+    await writeFile(ctx.inputs.logFile, logs.endsWith("\n") ? logs : `${logs}\n`, "utf8");
+  }
   return success({
     resourceType: "compose",
     resourceId: compose.composeId,
     appName: compose.appName,
-    result: { logs },
+    result: { logs, containerId, logFile: ctx.inputs.logFile },
   });
+}
+
+async function resolveLogContainerId(ctx: OperationContext, compose: ComposeRecord): Promise<string> {
+  if (ctx.inputs.containerId) {
+    return ctx.inputs.containerId;
+  }
+  const services = await ctx.client.get("compose.loadServices", {
+    composeId: compose.composeId,
+    type: "fetch",
+  });
+  const fromServices = pickContainer(services, ctx.inputs.serviceName, ctx.inputs.containerNamePattern);
+  if (fromServices) {
+    return fromServices;
+  }
+  const containers = await ctx.client.listStackContainers(
+    compose.appName,
+    compose.serverId ?? ctx.inputs.serverId,
+  );
+  const fallback =
+    containers.length > 0
+      ? containers
+      : await ctx.client.listMatchingContainers(compose.appName, undefined, compose.serverId ?? ctx.inputs.serverId);
+  const matched = fallback.find((container) =>
+    matchesContainer(container.name, container.serviceName, ctx.inputs.serviceName, ctx.inputs.containerNamePattern),
+  );
+  const containerId = matched?.containerId ?? fallback[0]?.containerId;
+  if (!containerId) {
+    throw new ActionError("Unable to resolve a container for compose-logs. Provide container-id, service-name, or container-name-pattern.");
+  }
+  return containerId;
+}
+
+function pickContainer(payload: unknown, serviceName?: string, pattern?: string): string | undefined {
+  const records = asArray(payload).filter(isRecord);
+  const nested = records.length > 0 ? records : flattenServiceRecords(payload);
+  for (const record of nested) {
+    const name = stringField(record, "name", "Name", "containerName", "serviceName", "Service");
+    const service = stringField(record, "serviceName", "Service", "name", "Name");
+    if (!matchesContainer(name, service, serviceName, pattern)) {
+      continue;
+    }
+    const containerId = stringField(record, "containerId", "ContainerId", "id", "Id", "ID");
+    if (containerId) {
+      return containerId;
+    }
+  }
+  return undefined;
+}
+
+function flattenServiceRecords(payload: unknown): Record<string, unknown>[] {
+  if (!isRecord(payload)) {
+    return [];
+  }
+  const collected: Record<string, unknown>[] = [];
+  for (const value of Object.values(payload)) {
+    if (Array.isArray(value)) {
+      collected.push(...value.filter(isRecord));
+    }
+  }
+  return collected;
+}
+
+function matchesContainer(
+  name: string | undefined,
+  serviceName: string | undefined,
+  expectedService?: string,
+  pattern?: string,
+): boolean {
+  if (!expectedService && !pattern) {
+    return true;
+  }
+  if (expectedService && (serviceName === expectedService || name === expectedService || (name ?? "").includes(expectedService))) {
+    return true;
+  }
+  if (pattern) {
+    try {
+      const regex = new RegExp(pattern);
+      return regex.test(name ?? "") || regex.test(serviceName ?? "");
+    } catch {
+      return (name ?? "").includes(pattern) || (serviceName ?? "").includes(pattern);
+    }
+  }
+  return false;
+}
+
+function stringifyLogs(payload: unknown): string {
+  if (typeof payload === "string") {
+    return payload;
+  }
+  if (Array.isArray(payload)) {
+    return payload.map((item) => (typeof item === "string" ? item : JSON.stringify(item))).join("\n");
+  }
+  if (isRecord(payload)) {
+    const text = stringField(payload, "logs", "log", "data", "message");
+    if (text) {
+      return text;
+    }
+  }
+  return JSON.stringify(payload ?? "");
 }
 
 async function moveCompose(ctx: OperationContext): Promise<OperationResult> {

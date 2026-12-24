@@ -1,13 +1,12 @@
-import { writeFile } from "node:fs/promises";
 import * as core from "@actions/core";
 import { stringifyRedacted } from "../client/redact.js";
 import type { OperationResult } from "../types.js";
 
-export async function writeOutputs(
+export function writeOutputs(
   result: OperationResult,
   secrets: string[],
-  outputJsonPath?: string,
-): Promise<void> {
+  emitResult: boolean,
+): void {
   core.setOutput("status", result.status);
   core.setOutput("resource-id", result.resourceId ?? "");
   core.setOutput("resource-type", result.resourceType ?? "");
@@ -15,10 +14,10 @@ export async function writeOutputs(
   core.setOutput("deployment-id", result.deploymentId ?? "");
   core.setOutput("deployment-status", result.deploymentStatus ?? "");
   core.setOutput("url", result.url ?? "");
-  const json = stringifyRedacted(result.result ?? {}, secrets);
-  core.setOutput("result", json);
-  if (outputJsonPath) {
-    await writeFile(outputJsonPath, `${json}\n`, "utf8");
+  if (emitResult) {
+    core.setOutput("result", stringifyRedacted(result.result ?? {}, secrets));
+  } else {
+    core.setOutput("result", "");
   }
 }
 

@@ -6,16 +6,18 @@ export async function waitForHealthUrl(options: {
   timeoutMs: number;
   pollIntervalMs: number;
   clock: Clock;
+  expectedStatus?: number;
   fetchImpl?: typeof fetch;
 }): Promise<void> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const deadline = options.clock.now() + options.timeoutMs;
+  const expectedStatus = options.expectedStatus ?? 200;
   let lastError = "no response";
 
   while (options.clock.now() <= deadline) {
     try {
       const response = await fetchImpl(options.url, { method: "GET" });
-      if (response.ok) {
+      if (response.status === expectedStatus) {
         return;
       }
       lastError = `HTTP ${response.status}`;

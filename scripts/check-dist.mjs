@@ -1,11 +1,8 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
 
-const committed = await readFile("dist/index.js", "utf8");
-const dir = await mkdtemp(join(tmpdir(), "dokploy-action-dist-"));
-const outfile = join(dir, "index.js");
+const committedJs = await readFile("dist/index.js", "utf8");
+const committedMap = await readFile("dist/index.js.map", "utf8");
 
 try {
   await build({
@@ -14,16 +11,20 @@ try {
     platform: "node",
     target: "node24",
     format: "cjs",
-    outfile,
+    outfile: "dist/index.js",
+    sourcemap: true,
     legalComments: "none",
     logLevel: "silent",
   });
-  const rebuilt = await readFile(outfile, "utf8");
-  if (rebuilt !== committed) {
-    console.error("Committed dist/index.js does not match a fresh build. Run npm run build and commit dist/.");
-    process.exit(1);
+  const rebuiltJs = await readFile("dist/index.js", "utf8");
+  const rebuiltMap = await readFile("dist/index.js.map", "utf8");
+  if (rebuiltJs !== committedJs || rebuiltMap !== committedMap) {
+    console.error("Committed dist/ does not match a fresh build. Run npm run build and commit dist/.");
+    process.exitCode = 1;
+  } else {
+    console.log("dist/index.js and dist/index.js.map match a fresh build.");
   }
-  console.log("dist/index.js matches a fresh build.");
 } finally {
-  await rm(dir, { recursive: true, force: true });
+  await writeFile("dist/index.js", committedJs);
+  await writeFile("dist/index.js.map", committedMap);
 }

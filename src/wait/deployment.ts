@@ -4,7 +4,6 @@ import type { Clock, DeploymentRecord } from "../types.js";
 
 const SUCCESS = new Set(["done", "success", "successful"]);
 const FAILURE = new Set(["error", "failed", "failure"]);
-const RUNNING = new Set(["running", "idle", "queued", "pending"]);
 
 export async function waitForNewDeployment(options: {
   client: DokployClient;
@@ -14,9 +13,18 @@ export async function waitForNewDeployment(options: {
   pollIntervalMs: number;
   clock: Clock;
   fallbackStatus?: () => Promise<string | undefined>;
+  fallbackSuccess?: string[];
+  fallbackFailure?: string[];
 }): Promise<DeploymentRecord> {
   const deadline = options.clock.now() + options.timeoutMs;
+  const fallbackSuccess = new Set(
+    (options.fallbackSuccess ?? ["done", "success", "successful"]).map((item) => item.toLowerCase()),
+  );
+  const fallbackFailure = new Set(
+    (options.fallbackFailure ?? ["error", "failed", "failure"]).map((item) => item.toLowerCase()),
+  );
   let seen: DeploymentRecord | undefined;
+  let sawProgress = false;
 
   while (options.clock.now() <= deadline) {
     const deployments = await options.list();
@@ -25,6 +33,7 @@ export async function waitForNewDeployment(options: {
       .sort(compareCreatedDesc);
     if (created[0]) {
       seen = created[0];
+      sawProgress = true;
       const status = (seen.status ?? "").toLowerCase();
       if (SUCCESS.has(status)) {
         return seen;
@@ -34,24 +43,20 @@ export async function waitForNewDeployment(options: {
       }
     } else if (options.fallbackStatus) {
       const fallback = (await options.fallbackStatus())?.toLowerCase();
-      if (fallback && SUCCESS.has(fallback) && seen === undefined) {
-        const latest = deployments.sort(compareCreatedDesc)[0];
-        if (latest) {
-          return latest;
-        }
+      if (fallback && (fallback === "running" || fallbackFailure.has(fallback))) {
+        sawProgress = true;
       }
-      if (fallback && FAILURE.has(fallback)) {
+      if (fallback && fallbackFailure.has(fallback) && sawProgress) {
         throw new ActionError("Deployment failed according to resource status");
       }
-      if (fallback && RUNNING.has(fallback)) {
-        // keep polling
+      if (fallback && fallbackSuccess.has(fallback) && sawProgress) {
+        return {
+          deploymentId: seen?.deploymentId ?? "",
+          status: fallback,
+        };
       }
     }
     await options.clock.sleep(options.pollIntervalMs);
-    const refreshed = created[0] ? deployments.find((item) => item.deploymentId === created[0]?.deploymentId) : undefined;
-    if (refreshed) {
-      seen = refreshed;
-    }
   }
 
   throw new ActionError("Timed out waiting for deployment", "timeout", seen);

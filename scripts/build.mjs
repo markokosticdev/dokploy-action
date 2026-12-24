@@ -10,6 +10,7 @@ await build({
   target: "node24",
   format: "cjs",
   outfile: "dist/index.js",
+  sourcemap: true,
   legalComments: "none",
   logLevel: "info",
 });

@@ -1,41 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { assertDestructiveAllowed, assertNotProtected } from "../../src/guards/index.js";
-import type { ActionInputs } from "../../src/inputs.js";
+import { actionInputs } from "./fixtures.js";
 
-function inputs(overrides: Partial<ActionInputs> = {}): ActionInputs {
-  return {
+function inputs(overrides: Parameters<typeof actionInputs>[0] = {}) {
+  return actionInputs({
     action: "compose-destroy",
-    dokployUrl: "https://dokploy.example.com",
-    apiKey: "k",
-    wait: true,
-    waitTimeout: 1200,
-    pollInterval: 10,
-    requestTimeout: 60,
-    retries: 3,
-    dryRun: false,
     protectedComposeIds: ["cmp_prod"],
     protectedAppNames: ["payments"],
     protectedApplicationIds: ["app_prod"],
     confirmDestroy: false,
-    summary: true,
-    commentOnPr: false,
-    commentMarker: "<!-- dokploy-action -->",
-    failOnError: true,
-    allowInsecureHttp: false,
-    verifySwarmRollout: false,
-    rolloutStableSeconds: 30,
-    redeploy: false,
-    freshVolumes: false,
-    deleteVolumes: false,
-    envMergeMode: "merge",
-    envDeleteKeys: [],
-    tail: 200,
-    ttlHours: 72,
-    ephemeralPrefix: "preview-",
-    expiresAtKey: "EPHEMERAL_EXPIRES_AT",
-    extra: {},
     ...overrides,
-  };
+  });
 }
 
 describe("guards", () => {

@@ -88,9 +88,58 @@ export class DokployClient {
 
   async searchDatabase(type: DatabaseType, query: Record<string, string | number | undefined>): Promise<DatabaseRecord[]> {
     if (type === "libsql") {
-      return [];
+      return this.listLibsql(query);
     }
     return asRecords(await this.get(`${type}.search`, query)) as DatabaseRecord[];
+  }
+
+  async listLibsql(query: Record<string, string | number | undefined> = {}): Promise<DatabaseRecord[]> {
+    const collected: DatabaseRecord[] = [];
+    const environmentId = typeof query.environmentId === "string" ? query.environmentId : undefined;
+    const projectId = typeof query.projectId === "string" ? query.projectId : undefined;
+    const environments: EnvironmentRecord[] = [];
+
+    if (environmentId) {
+      environments.push(await this.getEnvironment(environmentId));
+    } else if (projectId) {
+      const listed = await this.listEnvironments(projectId);
+      for (const environment of listed) {
+        environments.push(
+          environment.libsql && environment.libsql.length > 0
+            ? environment
+            : await this.getEnvironment(environment.environmentId),
+        );
+      }
+    } else {
+      for (const project of await this.listProjects()) {
+        const listed = project.environments ?? (await this.listEnvironments(project.projectId));
+        for (const environment of listed) {
+          environments.push(
+            environment.libsql && environment.libsql.length > 0
+              ? environment
+              : await this.getEnvironment(environment.environmentId),
+          );
+        }
+      }
+    }
+
+    for (const environment of environments) {
+      for (const database of environment.libsql ?? []) {
+        collected.push(database);
+      }
+    }
+
+    const name = typeof query.name === "string" ? query.name : undefined;
+    const q = typeof query.q === "string" ? query.q : undefined;
+    return collected.filter((database) => {
+      if (name && database.name !== name) {
+        return false;
+      }
+      if (q && !database.name.includes(q) && !(database.appName ?? "").includes(q)) {
+        return false;
+      }
+      return true;
+    });
   }
 
   async listComposeDeployments(composeId: string): Promise<DeploymentRecord[]> {

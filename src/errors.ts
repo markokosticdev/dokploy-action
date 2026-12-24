@@ -17,11 +17,19 @@ export class ActionError extends Error {
 export class HttpError extends ActionError {
   readonly httpStatus: number;
   readonly procedure: string;
+  readonly retryAfterMs?: number;
 
-  constructor(procedure: string, httpStatus: number, message: string, details?: unknown) {
+  constructor(
+    procedure: string,
+    httpStatus: number,
+    message: string,
+    details?: unknown,
+    retryAfterMs?: number,
+  ) {
     super(`${procedure} failed (${httpStatus}): ${message}`, "failed", details);
     this.name = "HttpError";
     this.httpStatus = httpStatus;
     this.procedure = procedure;
+    this.retryAfterMs = retryAfterMs;
   }
 }

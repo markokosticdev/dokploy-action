@@ -269,9 +269,10 @@ export async function deployApplication(ctx: OperationContext): Promise<Operatio
       if (ctx.inputs.healthUrl) {
         await waitForHealthUrl({
           url: ctx.inputs.healthUrl,
-          timeoutMs: timeoutMs(ctx.inputs),
+          timeoutMs: ctx.inputs.healthTimeout * 1000,
           pollIntervalMs: pollMs(ctx.inputs),
           clock: ctx.clock,
+          expectedStatus: ctx.inputs.healthExpectedStatus,
           fetchImpl: ctx.fetchImpl,
         });
       }

@@ -10,7 +10,9 @@ import type {
   ProjectRecord,
   ResolvedTarget,
 } from "../types.js";
+import { matchesDescriptionFilter } from "../util/description.js";
 import { isRecord } from "../util/json.js";
+import { composeMatches, matchesNameOrSuffix } from "../util/match.js";
 
 export async function resolveTarget(client: DokployClient, inputs: ActionInputs): Promise<ResolvedTarget> {
   const resolved: ResolvedTarget = {};
@@ -121,30 +123,61 @@ export async function resolveCompose(
     return undefined;
   }
   const env = environment ?? (await resolveEnvironment(client, inputs));
-  const matches = await client.searchCompose({
-    name: inputs.composeName,
-    appName: inputs.composeName ? undefined : inputs.appName,
-    environmentId: env?.environmentId,
+  const queryName = inputs.composeName ?? inputs.appName;
+  const searched = await client.searchCompose({
+    q: queryName,
+    environmentId: env?.environmentId ?? inputs.environmentId,
     projectId: inputs.projectId,
+    limit: 100,
   });
-  const filtered = matches.filter((compose) => {
-    if (inputs.composeName && compose.name !== inputs.composeName) {
-      return false;
-    }
-    if (!inputs.composeName && inputs.appName && compose.appName !== inputs.appName) {
-      return false;
-    }
-    return true;
-  });
-  if (filtered.length === 0 && env?.compose) {
-    return uniqueMatch(
-      env.compose.filter((compose) =>
-        inputs.composeName ? compose.name === inputs.composeName : compose.appName === inputs.appName,
-      ),
-      "compose",
-    );
+  const hydratedSearch = await hydrateComposeMatches(client, searched);
+  const fromSearch = hydratedSearch.filter((compose) => composeMatchesInputs(compose, inputs));
+  if (fromSearch.length > 0) {
+    return uniqueMatch(fromSearch, "compose");
   }
-  return uniqueMatch(filtered, "compose");
+
+  const detailed = env?.compose && env.compose.length > 0 ? env : env ? await client.getEnvironment(env.environmentId) : undefined;
+  const hydratedEnv = await hydrateComposeMatches(client, detailed?.compose ?? []);
+  return uniqueMatch(
+    hydratedEnv.filter((compose) => composeMatchesInputs(compose, inputs)),
+    "compose",
+  );
+}
+
+export function composeMatchesInputs(compose: ComposeRecord, inputs: ActionInputs): boolean {
+  if (
+    !composeMatches({
+      name: compose.name,
+      appName: compose.appName,
+      expectedName: inputs.composeName,
+      expectedAppName: inputs.composeName ? undefined : inputs.appName,
+      matchBy: inputs.matchBy,
+      suffixPattern: inputs.matchSuffixPattern,
+    })
+  ) {
+    return false;
+  }
+  if (inputs.composeName && inputs.appName) {
+    const appHit =
+      compose.appName === inputs.appName ||
+      matchesNameOrSuffix(compose.appName, inputs.appName, inputs.matchSuffixPattern);
+    if (!appHit) {
+      return false;
+    }
+  }
+  return matchesDescriptionFilter(compose.description, inputs.descriptionMatch);
+}
+
+async function hydrateComposeMatches(client: DokployClient, matches: ComposeRecord[]): Promise<ComposeRecord[]> {
+  const hydrated: ComposeRecord[] = [];
+  for (const compose of matches) {
+    if (compose.description !== undefined && compose.appName && compose.name && compose.env !== undefined) {
+      hydrated.push(compose);
+      continue;
+    }
+    hydrated.push(await client.getCompose(compose.composeId));
+  }
+  return hydrated;
 }
 
 export async function resolveApplication(

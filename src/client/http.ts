@@ -101,7 +101,13 @@ export class HttpClient {
       const parsed = text.length > 0 ? safeParse(text) : undefined;
       if (!response.ok) {
         const message = extractErrorMessage(parsed, text, response.statusText);
-        throw new HttpError(options.procedure, response.status, redactText(message, [this.options.apiKey]), parsed);
+        throw new HttpError(
+          options.procedure,
+          response.status,
+          redactText(message, [this.options.apiKey]),
+          parsed,
+          parseRetryAfter(response.headers.get("retry-after")),
+        );
       }
       return unwrapPayload(parsed) as T;
     } catch (error) {
@@ -162,14 +168,13 @@ export class HttpClient {
     return options.method === "GET" || !(error instanceof ActionError);
   }
 
-  private backoffMs(attempt: number, error: unknown): number {
-    const retryAfter = extractRetryAfter(error);
-    if (retryAfter !== undefined) {
-      return retryAfter;
+  backoffMs(attempt: number, error: unknown): number {
+    if (error instanceof HttpError && error.retryAfterMs !== undefined) {
+      return Math.min(30_000, error.retryAfterMs);
     }
-    const base = Math.min(8000, 250 * 2 ** attempt);
-    const jitter = Math.floor(this.random() * 200);
-    return base + jitter;
+    const base = Math.min(30_000, 1000 * 2 ** attempt);
+    const jitter = Math.floor(this.random() * 250);
+    return Math.min(30_000, base + jitter);
   }
 
   private assertUrl(baseUrl: string, allowInsecureHttp: boolean): void {
@@ -220,13 +225,17 @@ function extractErrorMessage(parsed: unknown, text: string, fallback: string): s
   return text.slice(0, 500) || fallback;
 }
 
-function extractRetryAfter(error: unknown): number | undefined {
-  if (!(error instanceof HttpError) || !isRecord(error.details)) {
+export function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) {
     return undefined;
   }
-  const retryAfter = error.details.retryAfter;
-  if (typeof retryAfter === "number") {
-    return retryAfter * 1000;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1000;
+  }
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) {
+    return Math.max(0, date - Date.now());
   }
   return undefined;
 }

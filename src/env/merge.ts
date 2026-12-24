@@ -2,7 +2,7 @@ import { parseJsonInput, isRecord } from "../util/json.js";
 import { envToMap, parseEnv, type EnvEntry } from "./parse.js";
 import { renderEnv } from "./render.js";
 
-export type EnvMergeMode = "replace" | "merge" | "delete";
+export type EnvMergeMode = "replace" | "merge" | "merge-keep-existing-keys" | "delete";
 
 export function mergeEnv(options: {
   current?: string | null;
@@ -29,6 +29,9 @@ export function mergeEnv(options: {
   }
 
   for (const [key, value] of incoming) {
+    if (options.mode === "merge-keep-existing-keys" && current.has(key)) {
+      continue;
+    }
     current.set(key, value);
   }
   for (const key of options.deleteKeys ?? []) {

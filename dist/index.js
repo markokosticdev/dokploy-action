@@ -23904,11 +23904,13 @@ var ActionError = class extends Error {
 var HttpError = class extends ActionError {
   httpStatus;
   procedure;
-  constructor(procedure, httpStatus, message, details) {
+  retryAfterMs;
+  constructor(procedure, httpStatus, message, details, retryAfterMs) {
     super(`${procedure} failed (${httpStatus}): ${message}`, "failed", details);
     this.name = "HttpError";
     this.httpStatus = httpStatus;
     this.procedure = procedure;
+    this.retryAfterMs = retryAfterMs;
   }
 };
 
@@ -24065,7 +24067,13 @@ var HttpClient = class {
       const parsed = text.length > 0 ? safeParse(text) : void 0;
       if (!response.ok) {
         const message = extractErrorMessage(parsed, text, response.statusText);
-        throw new HttpError(options.procedure, response.status, redactText(message, [this.options.apiKey]), parsed);
+        throw new HttpError(
+          options.procedure,
+          response.status,
+          redactText(message, [this.options.apiKey]),
+          parsed,
+          parseRetryAfter(response.headers.get("retry-after"))
+        );
       }
       return unwrapPayload(parsed);
     } catch (error) {
@@ -24120,13 +24128,12 @@ var HttpClient = class {
     return options.method === "GET" || !(error instanceof ActionError);
   }
   backoffMs(attempt, error) {
-    const retryAfter = extractRetryAfter(error);
-    if (retryAfter !== void 0) {
-      return retryAfter;
+    if (error instanceof HttpError && error.retryAfterMs !== void 0) {
+      return Math.min(3e4, error.retryAfterMs);
     }
-    const base = Math.min(8e3, 250 * 2 ** attempt);
-    const jitter = Math.floor(this.random() * 200);
-    return base + jitter;
+    const base = Math.min(3e4, 1e3 * 2 ** attempt);
+    const jitter = Math.floor(this.random() * 250);
+    return Math.min(3e4, base + jitter);
   }
   assertUrl(baseUrl, allowInsecureHttp) {
     let parsed;
@@ -24172,13 +24179,17 @@ function extractErrorMessage(parsed, text, fallback) {
   }
   return text.slice(0, 500) || fallback;
 }
-function extractRetryAfter(error) {
-  if (!(error instanceof HttpError) || !isRecord(error.details)) {
+function parseRetryAfter(value) {
+  if (!value) {
     return void 0;
   }
-  const retryAfter = error.details.retryAfter;
-  if (typeof retryAfter === "number") {
-    return retryAfter * 1e3;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1e3;
+  }
+  const date = Date.parse(value);
+  if (Number.isFinite(date)) {
+    return Math.max(0, date - Date.now());
   }
   return void 0;
 }
@@ -24241,9 +24252,50 @@ var DokployClient = class {
   }
   async searchDatabase(type, query) {
     if (type === "libsql") {
-      return [];
+      return this.listLibsql(query);
     }
     return asRecords(await this.get(`${type}.search`, query));
+  }
+  async listLibsql(query = {}) {
+    const collected = [];
+    const environmentId = typeof query.environmentId === "string" ? query.environmentId : void 0;
+    const projectId = typeof query.projectId === "string" ? query.projectId : void 0;
+    const environments = [];
+    if (environmentId) {
+      environments.push(await this.getEnvironment(environmentId));
+    } else if (projectId) {
+      const listed = await this.listEnvironments(projectId);
+      for (const environment of listed) {
+        environments.push(
+          environment.libsql && environment.libsql.length > 0 ? environment : await this.getEnvironment(environment.environmentId)
+        );
+      }
+    } else {
+      for (const project of await this.listProjects()) {
+        const listed = project.environments ?? await this.listEnvironments(project.projectId);
+        for (const environment of listed) {
+          environments.push(
+            environment.libsql && environment.libsql.length > 0 ? environment : await this.getEnvironment(environment.environmentId)
+          );
+        }
+      }
+    }
+    for (const environment of environments) {
+      for (const database of environment.libsql ?? []) {
+        collected.push(database);
+      }
+    }
+    const name = typeof query.name === "string" ? query.name : void 0;
+    const q = typeof query.q === "string" ? query.q : void 0;
+    return collected.filter((database) => {
+      if (name && database.name !== name) {
+        return false;
+      }
+      if (q && !database.name.includes(q) && !(database.appName ?? "").includes(q)) {
+        return false;
+      }
+      return true;
+    });
   }
   async listComposeDeployments(composeId) {
     return asRecords(await this.get("deployment.allByCompose", { composeId }));
@@ -24390,9 +24442,8 @@ ${result.message}` : void 0,
 }
 
 // src/github/outputs.ts
-var import_promises = require("node:fs/promises");
 var core = __toESM(require_core(), 1);
-async function writeOutputs(result, secrets, outputJsonPath) {
+function writeOutputs(result, secrets, emitResult) {
   core.setOutput("status", result.status);
   core.setOutput("resource-id", result.resourceId ?? "");
   core.setOutput("resource-type", result.resourceType ?? "");
@@ -24400,11 +24451,10 @@ async function writeOutputs(result, secrets, outputJsonPath) {
   core.setOutput("deployment-id", result.deploymentId ?? "");
   core.setOutput("deployment-status", result.deploymentStatus ?? "");
   core.setOutput("url", result.url ?? "");
-  const json = stringifyRedacted(result.result ?? {}, secrets);
-  core.setOutput("result", json);
-  if (outputJsonPath) {
-    await (0, import_promises.writeFile)(outputJsonPath, `${json}
-`, "utf8");
+  if (emitResult) {
+    core.setOutput("result", stringifyRedacted(result.result ?? {}, secrets));
+  } else {
+    core.setOutput("result", "");
   }
 }
 function setEarlyOutputs(fields) {
@@ -24442,8 +24492,23 @@ async function writeSummary(inputs, result, secrets) {
 ${result.message}
 `);
   }
+  const excerpt = logExcerpt(result.result);
+  if (excerpt) {
+    summary2.addHeading("Logs", 3).addCodeBlock(excerpt, "text");
+  }
   summary2.addHeading("Result", 3).addCodeBlock(stringifyRedacted(result.result ?? {}, secrets), "json");
   await summary2.write();
+}
+function logExcerpt(result) {
+  if (typeof result !== "object" || result === null || !("logs" in result)) {
+    return void 0;
+  }
+  const logs = result.logs;
+  if (typeof logs !== "string" || logs.trim() === "") {
+    return void 0;
+  }
+  const lines = logs.split(/\r?\n/);
+  return lines.slice(-40).join("\n");
 }
 
 // src/guards/index.ts
@@ -28794,9 +28859,6 @@ function parsePositiveInt(value, fallback, label) {
   }
   return parsed;
 }
-function hoursToMs(hours) {
-  return hours * 60 * 60 * 1e3;
-}
 function parseTimestamp(value) {
   if (typeof value === "number" && Number.isFinite(value)) {
     return value < 1e12 ? value * 1e3 : value;
@@ -28817,6 +28879,9 @@ function parseTimestamp(value) {
 // src/inputs.ts
 var operationSchema = external_exports.enum(OPERATIONS);
 var databaseTypeSchema = external_exports.enum(DATABASE_TYPES);
+var ENV_MERGE_MODES = ["replace", "merge", "merge-keep-existing-keys", "delete"];
+var MATCH_BY_VALUES = ["name", "app-name", "name-or-app-name"];
+var DEFAULT_MATCH_SUFFIX_PATTERN = "-[A-Za-z0-9]{6}$";
 function optional(name) {
   const value = core3.getInput(name).trim();
   return value === "" ? void 0 : value;
@@ -28867,15 +28932,20 @@ function readInputs() {
   const apiKey = required("api-key");
   const databaseTypeRaw = optional("database-type");
   const envMergeModeRaw = optional("env-merge-mode") ?? "merge";
-  if (!["replace", "merge", "delete"].includes(envMergeModeRaw)) {
-    throw new Error("env-merge-mode must be replace, merge, or delete");
+  if (!ENV_MERGE_MODES.includes(envMergeModeRaw)) {
+    throw new Error("env-merge-mode must be replace, merge, merge-keep-existing-keys, or delete");
   }
+  const matchByRaw = optional("match-by") ?? "name-or-app-name";
+  if (!MATCH_BY_VALUES.includes(matchByRaw)) {
+    throw new Error("match-by must be name, app-name, or name-or-app-name");
+  }
+  const waitTimeout = parsePositiveInt(optional("wait-timeout"), 1200, "wait-timeout");
   const inputs = {
     action,
     dokployUrl,
     apiKey,
     wait: parseBoolean(optional("wait"), true),
-    waitTimeout: parsePositiveInt(optional("wait-timeout"), 1200, "wait-timeout"),
+    waitTimeout,
     pollInterval: parsePositiveInt(optional("poll-interval"), 10, "poll-interval"),
     requestTimeout: parsePositiveInt(optional("request-timeout"), 60, "request-timeout"),
     retries: parsePositiveInt(optional("retries"), 3, "retries"),
@@ -28886,20 +28956,28 @@ function readInputs() {
     confirmDestroy: parseBoolean(optional("confirm-destroy"), false),
     summary: parseBoolean(optional("summary"), true),
     commentOnPr: parseBoolean(optional("comment-on-pr"), false),
-    commentMarker: optional("comment-marker") ?? "<!-- dokploy-action -->",
+    commentMarker: optional("comment-marker") ?? `dokploy-action:${action}`,
+    outputJson: parseBoolean(optional("output-json"), true),
     failOnError: parseBoolean(optional("fail-on-error"), true),
     allowInsecureHttp: parseBoolean(optional("allow-insecure-http"), false),
     verifySwarmRollout: parseBoolean(optional("verify-swarm-rollout"), false),
     rolloutStableSeconds: parsePositiveInt(optional("rollout-stable-seconds"), 30, "rollout-stable-seconds"),
+    healthTimeout: parsePositiveInt(optional("health-timeout"), waitTimeout, "health-timeout"),
+    healthExpectedStatus: parsePositiveInt(optional("health-expected-status"), 200, "health-expected-status"),
     redeploy: parseBoolean(optional("redeploy"), false),
     freshVolumes: parseBoolean(optional("fresh-volumes"), false),
-    deleteVolumes: parseBoolean(optional("delete-volumes"), false),
+    deleteVolumes: parseBoolean(optional("delete-volumes"), true),
     envMergeMode: envMergeModeRaw,
     envDeleteKeys: parseList(optional("env-delete-keys")),
     tail: parsePositiveInt(optional("tail"), 200, "tail"),
     ttlHours: parsePositiveInt(optional("ttl-hours"), 72, "ttl-hours"),
     ephemeralPrefix: optional("ephemeral-prefix") ?? "preview-",
     expiresAtKey: optional("expires-at-key") ?? "EPHEMERAL_EXPIRES_AT",
+    skipWithoutExpiry: parseBoolean(optional("skip-without-expiry"), true),
+    matchBy: matchByRaw,
+    matchSuffixPattern: optional("match-suffix-pattern") ?? DEFAULT_MATCH_SUFFIX_PATTERN,
+    downBeforeDelete: parseBoolean(optional("down-before-delete"), false),
+    ignoreMissing: parseBoolean(optional("ignore-missing"), false),
     extra: {}
   };
   assignOptional(inputs, "projectId", optional("project-id"));
@@ -28921,8 +28999,8 @@ function readInputs() {
   assignOptional(inputs, "appName", optional("app-name"));
   assignOptional(inputs, "expectedAppName", optional("expected-app-name"));
   assignOptional(inputs, "githubToken", optional("github-token"));
-  assignOptional(inputs, "outputJson", optional("output-json"));
   assignOptional(inputs, "expectedImage", optional("expected-image"));
+  assignOptional(inputs, "swarmServices", optional("swarm-services"));
   assignOptional(inputs, "healthUrl", optional("health-url"));
   assignOptional(inputs, "title", optional("title"));
   assignOptional(inputs, "description", optional("description"));
@@ -28943,6 +29021,8 @@ function readInputs() {
   assignOptional(inputs, "command", optional("command"));
   assignOptional(inputs, "serviceName", optional("service-name"));
   assignOptional(inputs, "containerId", optional("container-id"));
+  assignOptional(inputs, "containerNamePattern", optional("container-name-pattern"));
+  assignOptional(inputs, "logFile", optional("log-file"));
   assignOptional(inputs, "search", optional("search"));
   assignOptional(inputs, "payload", optional("payload"));
   assignOptional(inputs, "procedure", optional("procedure"));
@@ -28955,6 +29035,15 @@ function readInputs() {
   assignOptional(inputs, "queryJson", optional("query-json"));
   assignOptional(inputs, "name", optional("name"));
   assignOptional(inputs, "targetEnvironmentId", optional("target-environment-id"));
+  assignOptional(inputs, "descriptionMatch", optional("description-match"));
+  assignOptional(inputs, "downCommand", optional("down-command"));
+  assignOptional(inputs, "restoreCommand", optional("restore-command"));
+  if (optional("auto-deploy") !== void 0) {
+    inputs.autoDeploy = parseBoolean(optional("auto-deploy"), false);
+  }
+  if (optional("pull-images") !== void 0) {
+    inputs.pullImages = parseBoolean(optional("pull-images"), false);
+  }
   assignOptional(inputs, "databaseNameValue", optional("db-name"));
   assignOptional(inputs, "databaseUser", optional("database-user"));
   assignOptional(inputs, "databasePassword", optional("database-password"));
@@ -29081,6 +29170,86 @@ function asId(value) {
   return "";
 }
 
+// src/util/description.ts
+function parseDescriptionMetadata(description) {
+  const fields = {};
+  if (!description) {
+    return { fields };
+  }
+  for (const rawLine of description.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) {
+      continue;
+    }
+    const separator = line.indexOf("=");
+    if (separator <= 0) {
+      continue;
+    }
+    const key = line.slice(0, separator).trim();
+    const value = line.slice(separator + 1).trim();
+    if (key) {
+      fields[key] = value;
+    }
+  }
+  const expiresAt = parseTimestamp(fields.expiresAt);
+  return {
+    fields,
+    expiresAt,
+    kind: fields.kind,
+    branch: fields.branch
+  };
+}
+function matchesDescriptionFilter(description, filter) {
+  if (!filter) {
+    return true;
+  }
+  const metadata = parseDescriptionMetadata(description);
+  if (filter.includes("=")) {
+    const separator = filter.indexOf("=");
+    const key = filter.slice(0, separator).trim();
+    const value = filter.slice(separator + 1).trim();
+    return metadata.fields[key] === value;
+  }
+  return (description ?? "").includes(filter);
+}
+
+// src/util/match.ts
+function matchesNameOrSuffix(candidate, expected, suffixPattern) {
+  if (!candidate) {
+    return false;
+  }
+  if (candidate === expected) {
+    return true;
+  }
+  try {
+    const suffix = new RegExp(suffixPattern);
+    if (!candidate.startsWith(expected)) {
+      return false;
+    }
+    return suffix.test(candidate.slice(expected.length));
+  } catch {
+    return false;
+  }
+}
+function composeMatches(options) {
+  const { matchBy, suffixPattern } = options;
+  if (options.expectedName) {
+    const nameHit = matchBy !== "app-name" && (options.name === options.expectedName || matchesNameOrSuffix(options.appName, options.expectedName, suffixPattern));
+    const appHit = matchBy !== "name" && matchesNameOrSuffix(options.appName, options.expectedName, suffixPattern);
+    if (matchBy === "name") {
+      return nameHit;
+    }
+    if (matchBy === "app-name") {
+      return appHit;
+    }
+    return nameHit || appHit || options.name === options.expectedName;
+  }
+  if (options.expectedAppName) {
+    return matchesNameOrSuffix(options.appName, options.expectedAppName, suffixPattern);
+  }
+  return true;
+}
+
 // src/resolve/index.ts
 async function resolveTarget(client, inputs) {
   const resolved = {};
@@ -29167,30 +29336,54 @@ async function resolveCompose(client, inputs, environment) {
     return void 0;
   }
   const env = environment ?? await resolveEnvironment(client, inputs);
-  const matches = await client.searchCompose({
-    name: inputs.composeName,
-    appName: inputs.composeName ? void 0 : inputs.appName,
-    environmentId: env?.environmentId,
-    projectId: inputs.projectId
+  const queryName = inputs.composeName ?? inputs.appName;
+  const searched = await client.searchCompose({
+    q: queryName,
+    environmentId: env?.environmentId ?? inputs.environmentId,
+    projectId: inputs.projectId,
+    limit: 100
   });
-  const filtered = matches.filter((compose) => {
-    if (inputs.composeName && compose.name !== inputs.composeName) {
-      return false;
-    }
-    if (!inputs.composeName && inputs.appName && compose.appName !== inputs.appName) {
-      return false;
-    }
-    return true;
-  });
-  if (filtered.length === 0 && env?.compose) {
-    return uniqueMatch(
-      env.compose.filter(
-        (compose) => inputs.composeName ? compose.name === inputs.composeName : compose.appName === inputs.appName
-      ),
-      "compose"
-    );
+  const hydratedSearch = await hydrateComposeMatches(client, searched);
+  const fromSearch = hydratedSearch.filter((compose) => composeMatchesInputs(compose, inputs));
+  if (fromSearch.length > 0) {
+    return uniqueMatch(fromSearch, "compose");
   }
-  return uniqueMatch(filtered, "compose");
+  const detailed = env?.compose && env.compose.length > 0 ? env : env ? await client.getEnvironment(env.environmentId) : void 0;
+  const hydratedEnv = await hydrateComposeMatches(client, detailed?.compose ?? []);
+  return uniqueMatch(
+    hydratedEnv.filter((compose) => composeMatchesInputs(compose, inputs)),
+    "compose"
+  );
+}
+function composeMatchesInputs(compose, inputs) {
+  if (!composeMatches({
+    name: compose.name,
+    appName: compose.appName,
+    expectedName: inputs.composeName,
+    expectedAppName: inputs.composeName ? void 0 : inputs.appName,
+    matchBy: inputs.matchBy,
+    suffixPattern: inputs.matchSuffixPattern
+  })) {
+    return false;
+  }
+  if (inputs.composeName && inputs.appName) {
+    const appHit = compose.appName === inputs.appName || matchesNameOrSuffix(compose.appName, inputs.appName, inputs.matchSuffixPattern);
+    if (!appHit) {
+      return false;
+    }
+  }
+  return matchesDescriptionFilter(compose.description, inputs.descriptionMatch);
+}
+async function hydrateComposeMatches(client, matches) {
+  const hydrated = [];
+  for (const compose of matches) {
+    if (compose.description !== void 0 && compose.appName && compose.name && compose.env !== void 0) {
+      hydrated.push(compose);
+      continue;
+    }
+    hydrated.push(await client.getCompose(compose.composeId));
+  }
+  return hydrated;
 }
 async function resolveApplication(client, inputs, environment) {
   if (inputs.applicationId) {
@@ -29270,6 +29463,13 @@ function success(partial) {
     message: partial.message
   };
 }
+function skipped(message, result = {}) {
+  return {
+    status: "skipped",
+    result,
+    message
+  };
+}
 function dryRunResult(action, planned) {
   return {
     status: "dry-run",
@@ -29279,6 +29479,9 @@ function dryRunResult(action, planned) {
 }
 function timeoutMs(inputs) {
   return inputs.waitTimeout * 1e3;
+}
+function healthTimeoutMs(inputs) {
+  return inputs.healthTimeout * 1e3;
 }
 function pollMs(inputs) {
   return Math.max(1, inputs.pollInterval) * 1e3;
@@ -30122,6 +30325,9 @@ function mergeEnv(options) {
     return renderEnv(current);
   }
   for (const [key, value] of incoming) {
+    if (options.mode === "merge-keep-existing-keys" && current.has(key)) {
+      continue;
+    }
     current.set(key, value);
   }
   for (const key of options.deleteKeys ?? []) {
@@ -30160,15 +30366,22 @@ function stringifyEnvJsonValue(value) {
 // src/wait/deployment.ts
 var SUCCESS = /* @__PURE__ */ new Set(["done", "success", "successful"]);
 var FAILURE = /* @__PURE__ */ new Set(["error", "failed", "failure"]);
-var RUNNING = /* @__PURE__ */ new Set(["running", "idle", "queued", "pending"]);
 async function waitForNewDeployment(options) {
   const deadline = options.clock.now() + options.timeoutMs;
+  const fallbackSuccess = new Set(
+    (options.fallbackSuccess ?? ["done", "success", "successful"]).map((item) => item.toLowerCase())
+  );
+  const fallbackFailure = new Set(
+    (options.fallbackFailure ?? ["error", "failed", "failure"]).map((item) => item.toLowerCase())
+  );
   let seen;
+  let sawProgress = false;
   while (options.clock.now() <= deadline) {
     const deployments = await options.list();
     const created = deployments.filter((deployment) => !options.previousIds.has(deployment.deploymentId)).sort(compareCreatedDesc);
     if (created[0]) {
       seen = created[0];
+      sawProgress = true;
       const status = (seen.status ?? "").toLowerCase();
       if (SUCCESS.has(status)) {
         return seen;
@@ -30178,23 +30391,20 @@ async function waitForNewDeployment(options) {
       }
     } else if (options.fallbackStatus) {
       const fallback = (await options.fallbackStatus())?.toLowerCase();
-      if (fallback && SUCCESS.has(fallback) && seen === void 0) {
-        const latest = deployments.sort(compareCreatedDesc)[0];
-        if (latest) {
-          return latest;
-        }
+      if (fallback && (fallback === "running" || fallbackFailure.has(fallback))) {
+        sawProgress = true;
       }
-      if (fallback && FAILURE.has(fallback)) {
+      if (fallback && fallbackFailure.has(fallback) && sawProgress) {
         throw new ActionError("Deployment failed according to resource status");
       }
-      if (fallback && RUNNING.has(fallback)) {
+      if (fallback && fallbackSuccess.has(fallback) && sawProgress) {
+        return {
+          deploymentId: seen?.deploymentId ?? "",
+          status: fallback
+        };
       }
     }
     await options.clock.sleep(options.pollIntervalMs);
-    const refreshed = created[0] ? deployments.find((item) => item.deploymentId === created[0]?.deploymentId) : void 0;
-    if (refreshed) {
-      seen = refreshed;
-    }
   }
   throw new ActionError("Timed out waiting for deployment", "timeout", seen);
 }
@@ -30227,11 +30437,12 @@ function deploymentIds(deployments) {
 async function waitForHealthUrl(options) {
   const fetchImpl = options.fetchImpl ?? fetch;
   const deadline = options.clock.now() + options.timeoutMs;
+  const expectedStatus = options.expectedStatus ?? 200;
   let lastError = "no response";
   while (options.clock.now() <= deadline) {
     try {
       const response = await fetchImpl(options.url, { method: "GET" });
-      if (response.ok) {
+      if (response.status === expectedStatus) {
         return;
       }
       lastError = `HTTP ${response.status}`;
@@ -30489,9 +30700,10 @@ async function deployApplication(ctx) {
       if (ctx.inputs.healthUrl) {
         await waitForHealthUrl({
           url: ctx.inputs.healthUrl,
-          timeoutMs: timeoutMs(ctx.inputs),
+          timeoutMs: ctx.inputs.healthTimeout * 1e3,
           pollIntervalMs: pollMs(ctx.inputs),
           clock: ctx.clock,
+          expectedStatus: ctx.inputs.healthExpectedStatus,
           fetchImpl: ctx.fetchImpl
         });
       }
@@ -30608,6 +30820,9 @@ function guardApplication(ctx, application) {
   assertExpectedAppName(ctx.inputs.expectedAppName, application.appName);
 }
 
+// src/operations/compose.ts
+var import_promises = require("node:fs/promises");
+
 // src/wait/swarm.ts
 async function snapshotSwarm(client, appName, serverId) {
   const containers = await listRolloutContainers(client, appName, serverId);
@@ -30618,21 +30833,23 @@ async function snapshotSwarm(client, appName, serverId) {
 }
 async function waitForSwarmRollout(options) {
   const deadline = options.clock.now() + options.timeoutMs;
+  const desired = parseSwarmServices(options.swarmServices);
   let stableSince;
   let last = [];
   while (options.clock.now() <= deadline) {
     last = await listRolloutContainers(options.client, options.appName, options.serverId);
-    const evaluation = evaluateRollout(last, options.previous, options.expectedImage);
+    const scoped = filterServices(last, desired);
+    const evaluation = evaluateRollout(scoped, options.previous, desired);
     if (evaluation.rolledBack) {
-      throw new ActionError(evaluation.reason ?? "Swarm rollout rolled back", "rolled-back", last);
+      throw new ActionError(evaluation.reason ?? "Swarm rollout rolled back", "rolled-back", scoped);
     }
     if (evaluation.stable) {
       if (options.expectedImage) {
-        await assertExpectedImage(options.client, last, options.expectedImage, options.serverId);
+        await assertExpectedImage(options.client, scoped, options.expectedImage, options.serverId);
       }
       stableSince ??= options.clock.now();
       if (options.clock.now() - stableSince >= options.stableSeconds * 1e3) {
-        return last;
+        return scoped;
       }
     } else {
       stableSince = void 0;
@@ -30648,48 +30865,65 @@ async function listRolloutContainers(client, appName, serverId) {
   }
   return client.listMatchingContainers(appName, "stack", serverId);
 }
-function evaluateRollout(current, previous, expectedImage) {
+function parseSwarmServices(value) {
+  return parseList(value).map((item) => {
+    const [name, replicas] = item.split(":");
+    return {
+      name: name ?? item,
+      replicas: replicas && Number.isInteger(Number(replicas)) ? Number(replicas) : void 0
+    };
+  });
+}
+function evaluateRollout(current, previous, desired = []) {
   if (current.length === 0) {
     return { stable: false, rolledBack: false };
   }
-  const running = current.filter(isRunning);
-  const failed = current.filter(isFailed);
-  if (failed.length > 0 && running.length === 0) {
-    return { stable: false, rolledBack: true, reason: "All Swarm tasks failed" };
+  const previousIds = new Set(previous.taskIds);
+  for (const task of current) {
+    const isNew = previousIds.size === 0 || !previousIds.has(taskKey(task));
+    if (!isNew) {
+      continue;
+    }
+    if (isFailed(task) || isShutdownWithError(task) || mentionsRollback(task)) {
+      return {
+        stable: false,
+        rolledBack: true,
+        reason: `Swarm task ${taskKey(task)} failed or rolled back`
+      };
+    }
   }
-  const previousRunning = new Set(previous.taskIds);
   const previousRestored = previous.taskIds.length > 0 && previous.taskIds.every((id) => current.some((item) => taskKey(item) === id && isRunning(item)));
-  const failedNewTasks = failed.some((item) => !previousRunning.has(taskKey(item)));
+  const failedNewTasks = current.some((item) => !previousIds.has(taskKey(item)) && isFailed(item));
   if (previousRestored && failedNewTasks) {
     return { stable: false, rolledBack: true, reason: "Previous Swarm tasks were restored after a failed rollout" };
   }
-  if (expectedImage) {
-    const mismatched = running.filter((item) => item.image && !imageMatches(item.image, expectedImage));
-    if (mismatched.length > 0 && running.length > 0 && mismatched.length === running.length) {
-      const previousImages = previous.containers.map((item) => item.image).filter(Boolean);
-      if (previousImages.some((image) => image && imageMatches(image, mismatched[0]?.image ?? ""))) {
-        return {
-          stable: false,
-          rolledBack: true,
-          reason: `Running image does not match expected-image ${expectedImage}`
-        };
-      }
+  const services = desired.length > 0 ? desired : inferServices(current);
+  for (const service of services) {
+    const tasks = current.filter((item) => serviceNameOf(item) === service.name || services.length === 1);
+    const running = tasks.filter(isRunning);
+    const desiredCount = service.replicas ?? inferredDesired(tasks);
+    if (desiredCount > 0 && running.length !== desiredCount) {
+      return { stable: false, rolledBack: false };
+    }
+    if (running.length === 0) {
+      return { stable: false, rolledBack: false };
     }
   }
-  const stable = running.length > 0 && running.length === current.filter((item) => !isShutdown(item)).length && failed.length === 0;
-  return { stable, rolledBack: false };
+  return { stable: true, rolledBack: false };
 }
 async function assertExpectedImage(client, containers, expectedImage, serverId) {
   for (const container of containers.filter(isRunning)) {
     let image = container.image;
+    let digest;
     if (container.containerId) {
       try {
         const config = await client.getContainerConfig(container.containerId, serverId);
         image = extractImage(config) ?? image;
+        digest = extractDigest(config);
       } catch {
       }
     }
-    if (!image || !imageMatches(image, expectedImage)) {
+    if (!imageMatches(image, expectedImage, digest)) {
       throw new ActionError(
         `Container ${container.containerId || container.name || "unknown"} image ${image ?? "unknown"} does not match ${expectedImage}`,
         "rolled-back"
@@ -30710,23 +30944,121 @@ function extractImage(config) {
   }
   return void 0;
 }
+function extractDigest(config) {
+  const direct = stringField(config, "digest", "Digest", "imageDigest", "ImageID", "Id");
+  if (direct?.includes("sha256:")) {
+    return direct.slice(direct.indexOf("sha256:"));
+  }
+  if (isRecord(config.Config)) {
+    const nested = stringField(config.Config, "Image", "ImageID");
+    if (nested?.includes("sha256:")) {
+      return nested.slice(nested.indexOf("sha256:"));
+    }
+  }
+  return void 0;
+}
+function imageMatches(actual, expected, digest) {
+  if (actual === expected) {
+    return true;
+  }
+  const expectedDigest = digestOf(expected);
+  const actualDigest = digestOf(actual) ?? digestOf(digest);
+  return Boolean(expectedDigest && actualDigest && expectedDigest === actualDigest);
+}
+function digestOf(value) {
+  if (!value) {
+    return void 0;
+  }
+  const index = value.indexOf("sha256:");
+  return index >= 0 ? value.slice(index) : void 0;
+}
 function isRunning(container) {
-  const state = `${container.state ?? ""} ${container.status ?? ""} ${container.currentState ?? ""}`.toLowerCase();
-  return state.includes("running") || state.includes("ready");
+  const state = container.currentState ?? "";
+  return state.startsWith("Running");
 }
 function isFailed(container) {
-  const state = `${container.state ?? ""} ${container.status ?? ""} ${container.currentState ?? ""}`.toLowerCase();
-  return state.includes("failed") || state.includes("rejected") || state.includes("error");
+  const state = `${container.currentState ?? ""} ${container.state ?? ""}`.toLowerCase();
+  return state.includes("failed") || state.includes("rejected");
 }
-function isShutdown(container) {
-  const state = `${container.state ?? ""} ${container.status ?? ""} ${container.currentState ?? ""}`.toLowerCase();
-  return state.includes("shutdown") || state.includes("complete") || state.includes("exited");
+function isShutdownWithError(container) {
+  const state = (container.currentState ?? container.state ?? "").toLowerCase();
+  return state.includes("shutdown") && Boolean(taskError(container));
+}
+function mentionsRollback(container) {
+  return (taskError(container) ?? "").toLowerCase().includes("rollback");
+}
+function taskError(container) {
+  const value = container.error ?? container.Error ?? container.err;
+  return typeof value === "string" && value.length > 0 ? value : void 0;
 }
 function taskKey(container) {
   return container.taskId || container.containerId || container.name || "";
 }
-function imageMatches(actual, expected) {
-  return actual === expected || actual.endsWith(`/${expected}`) || actual.includes(expected);
+function serviceNameOf(container) {
+  return container.serviceName || container.name || "";
+}
+function filterServices(containers, desired) {
+  if (desired.length === 0) {
+    return containers;
+  }
+  const names = new Set(desired.map((item) => item.name));
+  return containers.filter((item) => {
+    const service = serviceNameOf(item);
+    return [...names].some((name) => service === name || service.endsWith(`_${name}`) || service.includes(name));
+  });
+}
+function inferServices(containers) {
+  const names = [...new Set(containers.map(serviceNameOf).filter(Boolean))];
+  if (names.length === 0) {
+    return [{ name: "" }];
+  }
+  return names.map((name) => ({ name }));
+}
+function inferredDesired(tasks) {
+  const desiredRunning = tasks.filter((item) => (item.desiredState ?? "").toLowerCase().startsWith("running"));
+  if (desiredRunning.length > 0) {
+    return desiredRunning.length;
+  }
+  return tasks.filter((item) => !isShutdown(item)).length;
+}
+function isShutdown(container) {
+  const state = `${container.currentState ?? ""} ${container.state ?? ""}`.toLowerCase();
+  return state.includes("shutdown") || state.includes("complete");
+}
+
+// src/operations/down.ts
+function defaultDownCommand(compose) {
+  if (compose.composeType === "docker-compose") {
+    return `compose -p ${compose.appName} down`;
+  }
+  return `stack rm ${compose.appName}`;
+}
+async function runDownBeforeDelete(ctx, compose) {
+  if (!ctx.inputs.downBeforeDelete) {
+    return;
+  }
+  const previousCommand = ctx.inputs.restoreCommand ?? compose.command ?? "";
+  const downCommand = ctx.inputs.downCommand ?? defaultDownCommand(compose);
+  await ctx.client.post("compose.update", { composeId: compose.composeId, command: downCommand });
+  try {
+    const previous = deploymentIds(await ctx.client.listComposeDeployments(compose.composeId));
+    await ctx.client.trigger("compose.deploy", { composeId: compose.composeId });
+    if (ctx.inputs.wait) {
+      await waitForNewDeployment({
+        client: ctx.client,
+        previousIds: previous,
+        list: () => ctx.client.listComposeDeployments(compose.composeId),
+        timeoutMs: timeoutMs(ctx.inputs),
+        pollIntervalMs: pollMs(ctx.inputs),
+        clock: ctx.clock,
+        fallbackStatus: async () => (await ctx.client.getCompose(compose.composeId)).composeStatus,
+        fallbackSuccess: ["done", "idle"],
+        fallbackFailure: ["error"]
+      });
+    }
+  } finally {
+    await ctx.client.post("compose.update", { composeId: compose.composeId, command: previousCommand });
+  }
 }
 
 // src/operations/compose.ts
@@ -30792,24 +31124,54 @@ async function getCompose(ctx) {
     result: compose
   });
 }
+function composeSourceFields(ctx) {
+  const githubSource = Boolean(
+    ctx.inputs.owner || ctx.inputs.repository || ctx.inputs.githubId || ctx.inputs.branch
+  );
+  return pickDefined({
+    name: ctx.inputs.name ?? ctx.inputs.composeName,
+    appName: ctx.inputs.appName,
+    description: ctx.inputs.description,
+    composeFile: ctx.inputs.composeFile,
+    composeType: ctx.inputs.composeType,
+    sourceType: ctx.inputs.sourceType ?? (ctx.inputs.composeFile ? "raw" : githubSource ? "github" : void 0),
+    composePath: ctx.inputs.composePath,
+    command: ctx.inputs.command,
+    isolatedDeployment: ctx.inputs.isolatedDeployment,
+    owner: ctx.inputs.owner,
+    repository: ctx.inputs.repository,
+    githubId: ctx.inputs.githubId,
+    branch: ctx.inputs.branch,
+    autoDeploy: ctx.inputs.autoDeploy,
+    pullImages: ctx.inputs.pullImages,
+    customGitUrl: ctx.inputs.customGitUrl,
+    serverId: ctx.inputs.serverId ?? ctx.target.serverId
+  });
+}
 async function createCompose(ctx) {
   const environmentId = requireEnvironmentId(ctx);
   const name = requireValue(ctx.inputs.composeName ?? ctx.inputs.name, "compose-name is required");
   const body = pickDefined({
     environmentId,
+    ...composeSourceFields(ctx),
     name,
-    appName: ctx.inputs.appName,
-    description: ctx.inputs.description,
-    composeType: ctx.inputs.composeType,
-    serverId: ctx.inputs.serverId ?? ctx.target.serverId,
-    composeFile: ctx.inputs.composeFile,
-    sourceType: ctx.inputs.sourceType ?? (ctx.inputs.composeFile ? "raw" : void 0),
     ...payloadObject(ctx)
   });
   return mutate(ctx, body, async () => {
     const created = await ctx.client.post("compose.create", body);
     const composeId = asId(created.composeId);
     const appName = typeof created.appName === "string" ? created.appName : ctx.inputs.appName;
+    if (needsComposeUpdate(ctx) || Object.keys(composeSourceFields(ctx)).length > 0) {
+      await ctx.client.post(
+        "compose.update",
+        pickDefined({
+          composeId,
+          ...composeSourceFields(ctx),
+          name,
+          ...payloadObject(ctx)
+        })
+      );
+    }
     if (ctx.inputs.env || ctx.inputs.envJson) {
       const env = mergeEnv({
         current: "",
@@ -30830,12 +31192,13 @@ async function ensureCompose(ctx) {
   const existing = await resolveCompose(ctx.client, ctx.inputs);
   if (existing) {
     guardCompose(ctx, existing);
-    if (ctx.inputs.composeFile || ctx.inputs.env || ctx.inputs.envJson || Object.keys(payloadObject(ctx)).length > 0) {
+    const shouldUpdate = Boolean(ctx.inputs.composeFile) || Boolean(ctx.inputs.env) || Boolean(ctx.inputs.envJson) || needsComposeUpdate(ctx) || Object.keys(payloadObject(ctx)).length > 0;
+    if (shouldUpdate) {
       ctx.target.composeId = existing.composeId;
       if (ctx.inputs.env || ctx.inputs.envJson) {
         await setComposeEnv(ctx);
       }
-      if (ctx.inputs.composeFile || Object.keys(payloadObject(ctx)).length > 0) {
+      if (ctx.inputs.composeFile || needsComposeUpdate(ctx) || Object.keys(payloadObject(ctx)).length > 0) {
         await updateCompose(ctx);
       }
     }
@@ -30849,20 +31212,17 @@ async function ensureCompose(ctx) {
   }
   return createCompose(ctx);
 }
+function needsComposeUpdate(ctx) {
+  return Boolean(
+    ctx.inputs.description || ctx.inputs.composePath || ctx.inputs.command || ctx.inputs.sourceType || ctx.inputs.composeType || ctx.inputs.owner || ctx.inputs.repository || ctx.inputs.githubId || ctx.inputs.branch || ctx.inputs.autoDeploy !== void 0 || ctx.inputs.pullImages !== void 0 || ctx.inputs.customGitUrl || ctx.inputs.isolatedDeployment !== void 0
+  );
+}
 async function updateCompose(ctx) {
   const compose = await loadCompose(ctx);
   guardCompose(ctx, compose);
   const body = pickDefined({
     composeId: compose.composeId,
-    name: ctx.inputs.name ?? ctx.inputs.composeName,
-    appName: ctx.inputs.appName,
-    description: ctx.inputs.description,
-    composeFile: ctx.inputs.composeFile,
-    composeType: ctx.inputs.composeType,
-    sourceType: ctx.inputs.sourceType,
-    composePath: ctx.inputs.composePath,
-    command: ctx.inputs.command,
-    isolatedDeployment: ctx.inputs.isolatedDeployment,
+    ...composeSourceFields(ctx),
     ...payloadObject(ctx)
   });
   return mutate(ctx, body, async () => {
@@ -30932,7 +31292,9 @@ async function deployCompose(ctx) {
         timeoutMs: timeoutMs(ctx.inputs),
         pollIntervalMs: pollMs(ctx.inputs),
         clock: ctx.clock,
-        fallbackStatus: async () => (await ctx.client.getCompose(compose.composeId)).composeStatus
+        fallbackStatus: async () => (await ctx.client.getCompose(compose.composeId)).composeStatus,
+        fallbackSuccess: ["done", "idle"],
+        fallbackFailure: ["error"]
       });
       if (ctx.inputs.verifySwarmRollout) {
         await waitForSwarmRollout({
@@ -30941,6 +31303,7 @@ async function deployCompose(ctx) {
           serverId: compose.serverId ?? ctx.inputs.serverId,
           previous: swarmBefore ?? { containers: [], taskIds: [] },
           expectedImage: ctx.inputs.expectedImage,
+          swarmServices: ctx.inputs.swarmServices,
           stableSeconds: ctx.inputs.rolloutStableSeconds,
           timeoutMs: timeoutMs(ctx.inputs),
           pollIntervalMs: pollMs(ctx.inputs),
@@ -30950,9 +31313,10 @@ async function deployCompose(ctx) {
       if (ctx.inputs.healthUrl) {
         await waitForHealthUrl({
           url: ctx.inputs.healthUrl,
-          timeoutMs: timeoutMs(ctx.inputs),
+          timeoutMs: healthTimeoutMs(ctx.inputs),
           pollIntervalMs: pollMs(ctx.inputs),
           clock: ctx.clock,
+          expectedStatus: ctx.inputs.healthExpectedStatus,
           fetchImpl: ctx.fetchImpl
         });
       }
@@ -30979,7 +31343,7 @@ async function runComposeCommand(ctx) {
   if (ctx.inputs.serviceName) {
     return runComposeServiceCommand(ctx, compose, command);
   }
-  const previousCommand = compose.command ?? "";
+  const previousCommand = ctx.inputs.restoreCommand ?? compose.command ?? "";
   return mutate(ctx, { composeId: compose.composeId, command }, async () => {
     await ctx.client.post("compose.update", { composeId: compose.composeId, command });
     try {
@@ -31037,34 +31401,134 @@ async function simpleComposeMutation(ctx, procedure) {
   });
 }
 async function destroyCompose(ctx) {
-  const compose = await loadCompose(ctx);
+  const compose = await resolveCompose(ctx.client, ctx.inputs);
+  if (!compose) {
+    if (ctx.inputs.ignoreMissing) {
+      return skipped("Compose service not found");
+    }
+    throw new ActionError("Compose service not found");
+  }
+  ctx.target.composeId = compose.composeId;
+  ctx.target.appName = compose.appName;
   guardCompose(ctx, compose);
   const body = { composeId: compose.composeId, deleteVolumes: ctx.inputs.deleteVolumes };
-  return mutate(ctx, body, async () => {
+  return mutate(ctx, { ...body, downBeforeDelete: ctx.inputs.downBeforeDelete }, async () => {
+    await runDownBeforeDelete(ctx, compose);
     await ctx.client.post("compose.delete", body);
     return success({
       resourceType: "compose",
       resourceId: compose.composeId,
       appName: compose.appName,
-      result: { deleted: true }
+      result: { deleted: true, deleteVolumes: ctx.inputs.deleteVolumes }
     });
   });
 }
 async function composeLogs(ctx) {
   const compose = await loadCompose(ctx);
-  const containerId = requireValue(ctx.inputs.containerId, "container-id is required for compose-logs");
-  const logs = await ctx.client.get("compose.readLogs", {
+  const containerId = await resolveLogContainerId(ctx, compose);
+  const logsPayload = await ctx.client.get("compose.readLogs", {
     composeId: compose.composeId,
     containerId,
     tail: ctx.inputs.tail,
     search: ctx.inputs.search
   });
+  const logs = stringifyLogs2(logsPayload);
+  if (ctx.inputs.logFile) {
+    await (0, import_promises.writeFile)(ctx.inputs.logFile, logs.endsWith("\n") ? logs : `${logs}
+`, "utf8");
+  }
   return success({
     resourceType: "compose",
     resourceId: compose.composeId,
     appName: compose.appName,
-    result: { logs }
+    result: { logs, containerId, logFile: ctx.inputs.logFile }
   });
+}
+async function resolveLogContainerId(ctx, compose) {
+  if (ctx.inputs.containerId) {
+    return ctx.inputs.containerId;
+  }
+  const services = await ctx.client.get("compose.loadServices", {
+    composeId: compose.composeId,
+    type: "fetch"
+  });
+  const fromServices = pickContainer(services, ctx.inputs.serviceName, ctx.inputs.containerNamePattern);
+  if (fromServices) {
+    return fromServices;
+  }
+  const containers = await ctx.client.listStackContainers(
+    compose.appName,
+    compose.serverId ?? ctx.inputs.serverId
+  );
+  const fallback = containers.length > 0 ? containers : await ctx.client.listMatchingContainers(compose.appName, void 0, compose.serverId ?? ctx.inputs.serverId);
+  const matched = fallback.find(
+    (container) => matchesContainer(container.name, container.serviceName, ctx.inputs.serviceName, ctx.inputs.containerNamePattern)
+  );
+  const containerId = matched?.containerId ?? fallback[0]?.containerId;
+  if (!containerId) {
+    throw new ActionError("Unable to resolve a container for compose-logs. Provide container-id, service-name, or container-name-pattern.");
+  }
+  return containerId;
+}
+function pickContainer(payload, serviceName, pattern) {
+  const records = asArray(payload).filter(isRecord);
+  const nested = records.length > 0 ? records : flattenServiceRecords(payload);
+  for (const record of nested) {
+    const name = stringField(record, "name", "Name", "containerName", "serviceName", "Service");
+    const service = stringField(record, "serviceName", "Service", "name", "Name");
+    if (!matchesContainer(name, service, serviceName, pattern)) {
+      continue;
+    }
+    const containerId = stringField(record, "containerId", "ContainerId", "id", "Id", "ID");
+    if (containerId) {
+      return containerId;
+    }
+  }
+  return void 0;
+}
+function flattenServiceRecords(payload) {
+  if (!isRecord(payload)) {
+    return [];
+  }
+  const collected = [];
+  for (const value of Object.values(payload)) {
+    if (Array.isArray(value)) {
+      collected.push(...value.filter(isRecord));
+    }
+  }
+  return collected;
+}
+function matchesContainer(name, serviceName, expectedService, pattern) {
+  if (!expectedService && !pattern) {
+    return true;
+  }
+  if (expectedService && (serviceName === expectedService || name === expectedService || (name ?? "").includes(expectedService))) {
+    return true;
+  }
+  if (pattern) {
+    try {
+      const regex = new RegExp(pattern);
+      return regex.test(name ?? "") || regex.test(serviceName ?? "");
+    } catch {
+      return (name ?? "").includes(pattern) || (serviceName ?? "").includes(pattern);
+    }
+  }
+  return false;
+}
+function stringifyLogs2(payload) {
+  if (typeof payload === "string") {
+    return payload;
+  }
+  if (Array.isArray(payload)) {
+    return payload.map((item) => typeof item === "string" ? item : JSON.stringify(item)).join("\n");
+  }
+  if (isRecord(payload)) {
+    const text = stringField(payload, "logs", "log", "data", "message");
+    if (text) {
+      return text;
+    }
+  }
+  return JSON.stringify(payload ?? "");
 }
 async function moveCompose(ctx) {
   const compose = await loadCompose(ctx);
@@ -31389,6 +31853,7 @@ async function verifyRollout(ctx) {
     serverId: ctx.inputs.serverId ?? ctx.target.serverId,
     previous: { containers: [], taskIds: [] },
     expectedImage: ctx.inputs.expectedImage,
+    swarmServices: ctx.inputs.swarmServices,
     stableSeconds: ctx.inputs.rolloutStableSeconds,
     timeoutMs: timeoutMs(ctx.inputs),
     pollIntervalMs: pollMs(ctx.inputs),
@@ -31528,17 +31993,28 @@ async function listCurrentDomains(ctx) {
 // src/operations/ephemeral.ts
 async function runEphemeralCleanup(ctx) {
   const prefix = ctx.inputs.ephemeralPrefix;
-  const ttlMs = hoursToMs(ctx.inputs.ttlHours);
   const now = ctx.clock.now();
   const candidates = await findEphemeralCompose(ctx, prefix);
   const expired = [];
+  let skippedWithoutExpiry = 0;
   for (const compose of candidates) {
     assertNotProtected(ctx.inputs, {
       composeId: compose.composeId,
       appName: compose.appName,
       name: compose.name
     });
-    if (isExpired(compose, ctx.inputs.expiresAtKey, ttlMs, now)) {
+    if (!matchesDescriptionFilter(compose.description, ctx.inputs.descriptionMatch)) {
+      continue;
+    }
+    const expiry = resolveExpiry(compose, ctx.inputs.expiresAtKey);
+    if (expiry === void 0) {
+      skippedWithoutExpiry += 1;
+      ctx.log.debug(
+        ctx.inputs.skipWithoutExpiry ? `Skipping ${compose.composeId}: missing expiresAt metadata` : `Skipping ${compose.composeId}: missing expiresAt metadata; createdAt TTL is not used`
+      );
+      continue;
+    }
+    if (expiry <= now) {
       expired.push(compose);
     }
   }
@@ -31546,12 +32022,14 @@ async function runEphemeralCleanup(ctx) {
     ctx,
     {
       prefix,
-      ttlHours: ctx.inputs.ttlHours,
+      descriptionMatch: ctx.inputs.descriptionMatch,
+      skipWithoutExpiry: ctx.inputs.skipWithoutExpiry,
       expired: expired.map((item) => ({ composeId: item.composeId, name: item.name, appName: item.appName }))
     },
     async () => {
       const deleted = [];
       for (const compose of expired) {
+        await runDownBeforeDelete(ctx, compose);
         await ctx.client.post("compose.delete", {
           composeId: compose.composeId,
           deleteVolumes: ctx.inputs.deleteVolumes
@@ -31560,7 +32038,11 @@ async function runEphemeralCleanup(ctx) {
       }
       return success({
         resourceType: "compose",
-        result: { deleted, skipped: candidates.length - deleted.length },
+        result: {
+          deleted,
+          skipped: candidates.length - deleted.length,
+          skippedWithoutExpiry
+        },
         message: `Deleted ${deleted.length} expired ephemeral compose stack(s).`
       });
     }
@@ -31594,22 +32076,25 @@ async function findEphemeralCompose(ctx, prefix) {
       }
     }
   }
-  return [...found.values()];
+  const hydrated = [];
+  for (const compose of found.values()) {
+    if (compose.description !== void 0 && compose.env !== void 0) {
+      hydrated.push(compose);
+    } else {
+      hydrated.push(await ctx.client.getCompose(compose.composeId));
+    }
+  }
+  return hydrated;
 }
 function matchesPrefix(compose, prefix) {
   return compose.name.startsWith(prefix) || compose.appName.startsWith(prefix);
 }
-function isExpired(compose, expiresAtKey, ttlMs, now) {
-  const env = envToMap(compose.env);
-  const expiresAt = parseTimestamp(env.get(expiresAtKey));
-  if (expiresAt !== void 0) {
-    return expiresAt <= now;
+function resolveExpiry(compose, expiresAtKey) {
+  const metadata = parseDescriptionMetadata(compose.description);
+  if (metadata.expiresAt !== void 0) {
+    return metadata.expiresAt;
   }
-  const createdAt = parseTimestamp(compose.createdAt);
-  if (createdAt === void 0) {
-    return false;
-  }
-  return createdAt + ttlMs <= now;
+  return parseTimestamp(envToMap(compose.env).get(expiresAtKey));
 }
 
 // src/operations/project.ts
@@ -31874,7 +32359,7 @@ async function run() {
     clock: systemClock,
     target
   });
-  await writeOutputs(result, secrets, inputs.outputJson);
+  writeOutputs(result, secrets, inputs.outputJson);
   await writeSummary(inputs, result, secrets);
   await upsertPullRequestComment(inputs, result, secrets);
   if (inputs.failOnError && (result.status === "failed" || result.status === "timeout" || result.status === "rolled-back")) {
@@ -31901,3 +32386,4 @@ if (entry.endsWith("index.js") || entry.endsWith("index.ts")) {
 0 && (module.exports = {
   run
 });
+//# sourceMappingURL=index.js.map

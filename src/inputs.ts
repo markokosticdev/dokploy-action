@@ -4,10 +4,14 @@ import { ALIAS_ACTIONS, OPERATIONS, type OperationName } from "./operations/name
 import { DATABASE_TYPES, type DatabaseType } from "./types.js";
 import { parseBoolean } from "./util/bool.js";
 import { parseList } from "./util/list.js";
+import type { MatchBy } from "./util/match.js";
 import { parsePositiveInt } from "./util/time.js";
 
 const operationSchema = z.enum(OPERATIONS);
 const databaseTypeSchema = z.enum(DATABASE_TYPES);
+const ENV_MERGE_MODES = ["replace", "merge", "merge-keep-existing-keys", "delete"] as const;
+const MATCH_BY_VALUES = ["name", "app-name", "name-or-app-name"] as const;
+export const DEFAULT_MATCH_SUFFIX_PATTERN = "-[A-Za-z0-9]{6}$";
 
 export interface ActionInputs {
   action: OperationName;
@@ -43,13 +47,16 @@ export interface ActionInputs {
   commentOnPr: boolean;
   commentMarker: string;
   githubToken?: string;
-  outputJson?: string;
+  outputJson: boolean;
   failOnError: boolean;
   allowInsecureHttp: boolean;
   verifySwarmRollout: boolean;
   rolloutStableSeconds: number;
   expectedImage?: string;
+  swarmServices?: string;
   healthUrl?: string;
+  healthTimeout: number;
+  healthExpectedStatus: number;
   redeploy: boolean;
   freshVolumes: boolean;
   deleteVolumes: boolean;
@@ -57,7 +64,7 @@ export interface ActionInputs {
   description?: string;
   env?: string;
   envJson?: string;
-  envMergeMode: "replace" | "merge" | "delete";
+  envMergeMode: (typeof ENV_MERGE_MODES)[number];
   envDeleteKeys: string[];
   createEnvFile?: boolean;
   composeFile?: string;
@@ -67,6 +74,8 @@ export interface ActionInputs {
   command?: string;
   serviceName?: string;
   containerId?: string;
+  containerNamePattern?: string;
+  logFile?: string;
   tail: number;
   search?: string;
   payload?: string;
@@ -78,6 +87,16 @@ export interface ActionInputs {
   ttlHours: number;
   ephemeralPrefix: string;
   expiresAtKey: string;
+  skipWithoutExpiry: boolean;
+  matchBy: MatchBy;
+  matchSuffixPattern: string;
+  descriptionMatch?: string;
+  downBeforeDelete: boolean;
+  downCommand?: string;
+  restoreCommand?: string;
+  ignoreMissing: boolean;
+  autoDeploy?: boolean;
+  pullImages?: boolean;
   databaseNameValue?: string;
   databaseUser?: string;
   databasePassword?: string;
@@ -193,16 +212,21 @@ export function readInputs(): ActionInputs {
   const apiKey = required("api-key");
   const databaseTypeRaw = optional("database-type");
   const envMergeModeRaw = optional("env-merge-mode") ?? "merge";
-  if (!["replace", "merge", "delete"].includes(envMergeModeRaw)) {
-    throw new Error("env-merge-mode must be replace, merge, or delete");
+  if (!ENV_MERGE_MODES.includes(envMergeModeRaw as (typeof ENV_MERGE_MODES)[number])) {
+    throw new Error("env-merge-mode must be replace, merge, merge-keep-existing-keys, or delete");
+  }
+  const matchByRaw = optional("match-by") ?? "name-or-app-name";
+  if (!MATCH_BY_VALUES.includes(matchByRaw as MatchBy)) {
+    throw new Error("match-by must be name, app-name, or name-or-app-name");
   }
 
+  const waitTimeout = parsePositiveInt(optional("wait-timeout"), 1200, "wait-timeout");
   const inputs: ActionInputs = {
     action,
     dokployUrl,
     apiKey,
     wait: parseBoolean(optional("wait"), true),
-    waitTimeout: parsePositiveInt(optional("wait-timeout"), 1200, "wait-timeout"),
+    waitTimeout,
     pollInterval: parsePositiveInt(optional("poll-interval"), 10, "poll-interval"),
     requestTimeout: parsePositiveInt(optional("request-timeout"), 60, "request-timeout"),
     retries: parsePositiveInt(optional("retries"), 3, "retries"),
@@ -213,20 +237,28 @@ export function readInputs(): ActionInputs {
     confirmDestroy: parseBoolean(optional("confirm-destroy"), false),
     summary: parseBoolean(optional("summary"), true),
     commentOnPr: parseBoolean(optional("comment-on-pr"), false),
-    commentMarker: optional("comment-marker") ?? "<!-- dokploy-action -->",
+    commentMarker: optional("comment-marker") ?? `dokploy-action:${action}`,
+    outputJson: parseBoolean(optional("output-json"), true),
     failOnError: parseBoolean(optional("fail-on-error"), true),
     allowInsecureHttp: parseBoolean(optional("allow-insecure-http"), false),
     verifySwarmRollout: parseBoolean(optional("verify-swarm-rollout"), false),
     rolloutStableSeconds: parsePositiveInt(optional("rollout-stable-seconds"), 30, "rollout-stable-seconds"),
+    healthTimeout: parsePositiveInt(optional("health-timeout"), waitTimeout, "health-timeout"),
+    healthExpectedStatus: parsePositiveInt(optional("health-expected-status"), 200, "health-expected-status"),
     redeploy: parseBoolean(optional("redeploy"), false),
     freshVolumes: parseBoolean(optional("fresh-volumes"), false),
-    deleteVolumes: parseBoolean(optional("delete-volumes"), false),
+    deleteVolumes: parseBoolean(optional("delete-volumes"), true),
     envMergeMode: envMergeModeRaw as ActionInputs["envMergeMode"],
     envDeleteKeys: parseList(optional("env-delete-keys")),
     tail: parsePositiveInt(optional("tail"), 200, "tail"),
     ttlHours: parsePositiveInt(optional("ttl-hours"), 72, "ttl-hours"),
     ephemeralPrefix: optional("ephemeral-prefix") ?? "preview-",
     expiresAtKey: optional("expires-at-key") ?? "EPHEMERAL_EXPIRES_AT",
+    skipWithoutExpiry: parseBoolean(optional("skip-without-expiry"), true),
+    matchBy: matchByRaw as MatchBy,
+    matchSuffixPattern: optional("match-suffix-pattern") ?? DEFAULT_MATCH_SUFFIX_PATTERN,
+    downBeforeDelete: parseBoolean(optional("down-before-delete"), false),
+    ignoreMissing: parseBoolean(optional("ignore-missing"), false),
     extra: {},
   };
 
@@ -249,8 +281,8 @@ export function readInputs(): ActionInputs {
   assignOptional(inputs, "appName", optional("app-name"));
   assignOptional(inputs, "expectedAppName", optional("expected-app-name"));
   assignOptional(inputs, "githubToken", optional("github-token"));
-  assignOptional(inputs, "outputJson", optional("output-json"));
   assignOptional(inputs, "expectedImage", optional("expected-image"));
+  assignOptional(inputs, "swarmServices", optional("swarm-services"));
   assignOptional(inputs, "healthUrl", optional("health-url"));
   assignOptional(inputs, "title", optional("title"));
   assignOptional(inputs, "description", optional("description"));
@@ -271,6 +303,8 @@ export function readInputs(): ActionInputs {
   assignOptional(inputs, "command", optional("command"));
   assignOptional(inputs, "serviceName", optional("service-name"));
   assignOptional(inputs, "containerId", optional("container-id"));
+  assignOptional(inputs, "containerNamePattern", optional("container-name-pattern"));
+  assignOptional(inputs, "logFile", optional("log-file"));
   assignOptional(inputs, "search", optional("search"));
   assignOptional(inputs, "payload", optional("payload"));
   assignOptional(inputs, "procedure", optional("procedure"));
@@ -283,6 +317,15 @@ export function readInputs(): ActionInputs {
   assignOptional(inputs, "queryJson", optional("query-json"));
   assignOptional(inputs, "name", optional("name"));
   assignOptional(inputs, "targetEnvironmentId", optional("target-environment-id"));
+  assignOptional(inputs, "descriptionMatch", optional("description-match"));
+  assignOptional(inputs, "downCommand", optional("down-command"));
+  assignOptional(inputs, "restoreCommand", optional("restore-command"));
+  if (optional("auto-deploy") !== undefined) {
+    inputs.autoDeploy = parseBoolean(optional("auto-deploy"), false);
+  }
+  if (optional("pull-images") !== undefined) {
+    inputs.pullImages = parseBoolean(optional("pull-images"), false);
+  }
   assignOptional(inputs, "databaseNameValue", optional("db-name"));
   assignOptional(inputs, "databaseUser", optional("database-user"));
   assignOptional(inputs, "databasePassword", optional("database-password"));
@@ -378,4 +421,3 @@ function assignOptional(inputs: ActionInputs, key: keyof ActionInputs, value: st
     (inputs[key] as string | undefined) = value;
   }
 }
-

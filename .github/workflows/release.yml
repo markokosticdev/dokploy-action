@@ -28,3 +28,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: gh release create "$TAG" --generate-notes --verify-tag
+      - name: Move floating major and minor tags
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          major="${version%%.*}"
+          rest="${version#*.}"
+          minor="${rest%%.*}"
+          git tag -f "v${major}" "${GITHUB_SHA}"
+          git tag -f "v${major}.${minor}" "${GITHUB_SHA}"
+          git push origin "v${major}" "v${major}.${minor}" --force

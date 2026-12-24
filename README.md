@@ -58,7 +58,8 @@ Sub-action aliases:
 | `confirm-destroy` | `false` | Required for destructive operations |
 | `protected-compose-ids` | | Denylist of compose IDs |
 | `protected-app-names` | | Denylist of app names |
-| `verify-swarm-rollout` | `false` | Verify Swarm tasks after compose deploy |
+| `verify-swarm-rollout` | `false` | Verify the Swarm rollout after compose deploy |
+| `rollout-verification` | `service` | `service` inspects Swarm services; `tasks` uses task lists |
 | `output-json` | `true` | Emit the redacted `result` output |
 | `comment-marker` | `dokploy-action:<action>` | Pull request comment upsert marker |
 | `comment-on-pr` | `false` | Upsert a pull request comment |
@@ -75,7 +76,9 @@ Full operation reference: [docs/operations.md](docs/operations.md).
 | `app-name` | Dokploy `appName` |
 | `deployment-id` | Deployment ID when a deploy ran |
 | `deployment-status` | Final deployment status |
-| `url` | First domain URL when available |
+| `url` | First domain URL or generated host URL when available |
+| `host` | Generated hostname from `domain-generate` |
+| `created` | `true` or `false` from `compose-ensure` |
 | `result` | Redacted JSON payload |
 
 Create operations set `resource-id` as soon as Dokploy returns an ID so later cleanup steps can still find the resource if a wait fails.

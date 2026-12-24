@@ -38,10 +38,10 @@ Resources can be addressed by ID or by name. Name lookup uses `project-name`, `e
 | `compose-list` | Optional project/environment selectors and `search`. |
 | `compose-get` | `compose-id` or `compose-name`. |
 | `compose-create` | Environment selector, `compose-name`, and source fields. GitHub source needs `owner`, `repository`, `github-id`, `branch`, and usually `compose-path`. |
-| `compose-ensure` | Same selectors as get/create. Updates GitHub source fields, compose file, and env when the stack already exists. Matches Dokploy `appName` suffixes and `description-match`. |
+| `compose-ensure` | Same selectors as get/create. Updates GitHub source fields, compose file, and env when the stack already exists. Matches Dokploy `appName` suffixes and `description-match`. Emits `created` as `true` or `false`. |
 | `compose-update` | Compose selector. Persists `owner`, `repository`, `github-id`, `branch`, `auto-deploy`, `compose-path`, and `pull-images`. |
 | `compose-set-env` | Compose selector plus `env` or `env-json`. Use `env-merge-mode`. |
-| `compose-deploy` | Compose selector. Waits for a new deployment. Compose fallback treats `composeStatus` `done` or `idle` as success and `error` as failure. Optional Swarm verification and `health-url`. |
+| `compose-deploy` | Compose selector. Waits for a new deployment. Compose fallback treats `composeStatus` `done` or `idle` as success and `error` as failure. Optional Swarm verification and `health-url`. Deploy wait and Swarm wait share one `wait-timeout` deadline. |
 | `compose-run-command` | Compose selector and `command`. Service-level commands also need `service-name`. |
 | `compose-start` / `compose-stop` / `compose-cancel` | Compose selector. |
 | `compose-destroy` | Compose selector plus `confirm-destroy`. `delete-volumes` defaults to `true`. Optional `down-before-delete`, `down-command`, `restore-command`, and `ignore-missing`. |
@@ -85,7 +85,7 @@ Set `database-type` to `postgres`, `mysql`, `mariadb`, `mongo`, `redis`, or `lib
 | Action | How to use |
 | --- | --- |
 | `domain-list` | Compose or application selector. |
-| `domain-generate` | Compose or application selector. |
+| `domain-generate` | `app-name`. Emits `host`, `url`, and `result`. |
 | `domain-create` / `domain-ensure` | `host` plus compose or application selector. Optional `path`, `port`, `https`, `certificate-type`, `service-name`. |
 | `domain-update` | `domain-id` and the fields to change. |
 | `domain-delete` | `domain-id` plus `confirm-destroy`. |
@@ -99,7 +99,7 @@ Set `database-type` to `postgres`, `mysql`, `mariadb`, `mongo`, `redis`, or `lib
 | `deployment-wait` | `deployment-id` plus compose or application selector. |
 | `deployment-logs` | `deployment-id`, optional `tail`. |
 | `deployment-queue` | No extra inputs. |
-| `rollout-verify` | `app-name` or a resolved compose target. Honors `swarm-services` and `expected-image`. |
+| `rollout-verify` | `app-name` or a resolved compose target. Honors `rollout-verification`, `swarm-services`, `expected-image`, and `expected-image-services`. |
 | `container-list` | `app-name` or a resolved compose target. |
 | `preview-deployment-list` | Application selector. |
 | `preview-deployment-redeploy` / `preview-deployment-delete` | `preview-deployment-id`. Delete requires `confirm-destroy`. |

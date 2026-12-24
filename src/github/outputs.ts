@@ -14,6 +14,8 @@ export function writeOutputs(
   core.setOutput("deployment-id", result.deploymentId ?? "");
   core.setOutput("deployment-status", result.deploymentStatus ?? "");
   core.setOutput("url", result.url ?? "");
+  core.setOutput("host", result.host ?? "");
+  core.setOutput("created", result.created === undefined ? "" : String(result.created));
   if (emitResult) {
     core.setOutput("result", stringifyRedacted(result.result ?? {}, secrets));
   } else {

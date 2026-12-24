@@ -115,14 +115,21 @@ async function deploymentLogs(ctx: OperationContext): Promise<OperationResult> {
 
 async function verifyRollout(ctx: OperationContext): Promise<OperationResult> {
   const appName = requireValue(ctx.inputs.appName ?? ctx.target.appName, "app-name is required");
-  const previous = await snapshotSwarm(ctx.client, appName, ctx.inputs.serverId ?? ctx.target.serverId);
+  const previous = await snapshotSwarm(ctx.client, appName, ctx.inputs.serverId ?? ctx.target.serverId, {
+    swarmServices: ctx.inputs.swarmServices,
+    verification: ctx.inputs.rolloutVerification,
+    log: ctx.log,
+  });
   const containers = await waitForSwarmRollout({
     client: ctx.client,
     appName,
     serverId: ctx.inputs.serverId ?? ctx.target.serverId,
-    previous: { containers: [], taskIds: [] },
+    previous,
     expectedImage: ctx.inputs.expectedImage,
+    expectedImageServices: ctx.inputs.expectedImageServices,
     swarmServices: ctx.inputs.swarmServices,
+    verification: ctx.inputs.rolloutVerification,
+    requireProgress: false,
     stableSeconds: ctx.inputs.rolloutStableSeconds,
     timeoutMs: timeoutMs(ctx.inputs),
     pollIntervalMs: pollMs(ctx.inputs),

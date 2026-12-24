@@ -23965,6 +23965,18 @@ function stringField(record, ...keys) {
   }
   return void 0;
 }
+function numberField(record, ...keys) {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+    if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+      return Number(value);
+    }
+  }
+  return void 0;
+}
 
 // src/client/redact.ts
 var SENSITIVE_KEY = /^(env|previewEnv|buildArgs|buildSecrets|refreshToken|password|databasePassword|databaseRootPassword|secretAccessKey|accessKey|apiKey|api-key|token|authorization|privateKey|sshPrivateKey)$/i;
@@ -24321,6 +24333,9 @@ var DokployClient = class {
   async getContainerConfig(containerId, serverId) {
     return asRecord(await this.get("docker.getConfig", { containerId, serverId }), "container config");
   }
+  async getInspect(containerId, serverId) {
+    return this.get("docker.getConfig", { containerId, serverId });
+  }
   async listDomainsForCompose(composeId) {
     return asRecords(await this.get("domain.byComposeId", { composeId }));
   }
@@ -24451,6 +24466,8 @@ function writeOutputs(result, secrets, emitResult) {
   core.setOutput("deployment-id", result.deploymentId ?? "");
   core.setOutput("deployment-status", result.deploymentStatus ?? "");
   core.setOutput("url", result.url ?? "");
+  core.setOutput("host", result.host ?? "");
+  core.setOutput("created", result.created === void 0 ? "" : String(result.created));
   if (emitResult) {
     core.setOutput("result", stringifyRedacted(result.result ?? {}, secrets));
   } else {
@@ -28961,6 +28978,7 @@ function readInputs() {
     failOnError: parseBoolean(optional("fail-on-error"), true),
     allowInsecureHttp: parseBoolean(optional("allow-insecure-http"), false),
     verifySwarmRollout: parseBoolean(optional("verify-swarm-rollout"), false),
+    rolloutVerification: parseRolloutVerification(optional("rollout-verification")),
     rolloutStableSeconds: parsePositiveInt(optional("rollout-stable-seconds"), 30, "rollout-stable-seconds"),
     healthTimeout: parsePositiveInt(optional("health-timeout"), waitTimeout, "health-timeout"),
     healthExpectedStatus: parsePositiveInt(optional("health-expected-status"), 200, "health-expected-status"),
@@ -29000,6 +29018,7 @@ function readInputs() {
   assignOptional(inputs, "expectedAppName", optional("expected-app-name"));
   assignOptional(inputs, "githubToken", optional("github-token"));
   assignOptional(inputs, "expectedImage", optional("expected-image"));
+  assignOptional(inputs, "expectedImageServices", optional("expected-image-services"));
   assignOptional(inputs, "swarmServices", optional("swarm-services"));
   assignOptional(inputs, "healthUrl", optional("health-url"));
   assignOptional(inputs, "title", optional("title"));
@@ -29131,6 +29150,15 @@ function readInputs() {
     inputs.isolatedDeployment = parseBoolean(optional("isolated-deployment"), false);
   }
   return inputs;
+}
+function parseRolloutVerification(value) {
+  if (value === void 0 || value === "") {
+    return "service";
+  }
+  if (value === "service" || value === "tasks") {
+    return value;
+  }
+  throw new Error("rollout-verification must be service or tasks");
 }
 function assignOptional(inputs, key, value) {
   if (value !== void 0) {
@@ -29460,6 +29488,8 @@ function success(partial) {
     deploymentId: partial.deploymentId,
     deploymentStatus: partial.deploymentStatus,
     url: partial.url,
+    host: partial.host,
+    created: partial.created,
     message: partial.message
   };
 }
@@ -30363,11 +30393,57 @@ function stringifyEnvJsonValue(value) {
   return JSON.stringify(value);
 }
 
+// src/wait/poll.ts
+var TRANSIENT_MESSAGE_MARKERS = [
+  "ssh connection",
+  "services not found",
+  "remote command failed",
+  "exit code 128"
+];
+function isFailFastPollError(error) {
+  return error instanceof HttpError && (error.httpStatus === 401 || error.httpStatus === 403);
+}
+function isTransientPollError(error) {
+  if (isFailFastPollError(error)) {
+    return false;
+  }
+  if (error instanceof HttpError) {
+    if (error.httpStatus === 404 || error.httpStatus === 429 || error.httpStatus >= 500) {
+      return true;
+    }
+    if (error.httpStatus === 400) {
+      return hasTransientMessage(error.message);
+    }
+    return false;
+  }
+  if (error instanceof ActionError) {
+    if (error.status === "timeout" || error.status === "failed") {
+      return error.status === "timeout" || hasTransientMessage(error.message) || isNetworkMessage(error.message);
+    }
+    return hasTransientMessage(error.message) || isNetworkMessage(error.message);
+  }
+  if (error instanceof Error) {
+    return isNetworkMessage(error.message) || hasTransientMessage(error.message);
+  }
+  return false;
+}
+function resolveDeadline(clock, timeoutMs2, deadline) {
+  return deadline ?? clock.now() + timeoutMs2;
+}
+function hasTransientMessage(message) {
+  const normalized = message.toLowerCase();
+  return TRANSIENT_MESSAGE_MARKERS.some((marker) => normalized.includes(marker));
+}
+function isNetworkMessage(message) {
+  const normalized = message.toLowerCase();
+  return normalized.includes("network error") || normalized.includes("fetch failed") || normalized.includes("econnreset") || normalized.includes("econnrefused") || normalized.includes("etimedout") || normalized.includes("socket hang up");
+}
+
 // src/wait/deployment.ts
 var SUCCESS = /* @__PURE__ */ new Set(["done", "success", "successful"]);
 var FAILURE = /* @__PURE__ */ new Set(["error", "failed", "failure"]);
 async function waitForNewDeployment(options) {
-  const deadline = options.clock.now() + options.timeoutMs;
+  const deadline = resolveDeadline(options.clock, options.timeoutMs, options.deadline);
   const fallbackSuccess = new Set(
     (options.fallbackSuccess ?? ["done", "success", "successful"]).map((item) => item.toLowerCase())
   );
@@ -30377,31 +30453,40 @@ async function waitForNewDeployment(options) {
   let seen;
   let sawProgress = false;
   while (options.clock.now() <= deadline) {
-    const deployments = await options.list();
-    const created = deployments.filter((deployment) => !options.previousIds.has(deployment.deploymentId)).sort(compareCreatedDesc);
-    if (created[0]) {
-      seen = created[0];
-      sawProgress = true;
-      const status = (seen.status ?? "").toLowerCase();
-      if (SUCCESS.has(status)) {
-        return seen;
-      }
-      if (FAILURE.has(status)) {
-        throw new ActionError(`Deployment ${seen.deploymentId} failed`, "failed", seen);
-      }
-    } else if (options.fallbackStatus) {
-      const fallback = (await options.fallbackStatus())?.toLowerCase();
-      if (fallback && (fallback === "running" || fallbackFailure.has(fallback))) {
+    try {
+      const deployments = await options.list();
+      const created = deployments.filter((deployment) => !options.previousIds.has(deployment.deploymentId)).sort(compareCreatedDesc);
+      if (created[0]) {
+        seen = created[0];
         sawProgress = true;
+        const status = (seen.status ?? "").toLowerCase();
+        if (SUCCESS.has(status)) {
+          return seen;
+        }
+        if (FAILURE.has(status)) {
+          throw new ActionError(`Deployment ${seen.deploymentId} failed`, "failed", seen);
+        }
+      } else if (options.fallbackStatus) {
+        const fallback = (await options.fallbackStatus())?.toLowerCase();
+        if (fallback && (fallback === "running" || fallbackFailure.has(fallback))) {
+          sawProgress = true;
+        }
+        if (fallback && fallbackFailure.has(fallback) && sawProgress) {
+          throw new ActionError("Deployment failed according to resource status");
+        }
+        if (fallback && fallbackSuccess.has(fallback) && sawProgress) {
+          return {
+            deploymentId: seen?.deploymentId ?? "",
+            status: fallback
+          };
+        }
       }
-      if (fallback && fallbackFailure.has(fallback) && sawProgress) {
-        throw new ActionError("Deployment failed according to resource status");
+    } catch (error) {
+      if (error instanceof ActionError && error.status === "failed" && !isTransientPollError(error)) {
+        throw error;
       }
-      if (fallback && fallbackSuccess.has(fallback) && sawProgress) {
-        return {
-          deploymentId: seen?.deploymentId ?? "",
-          status: fallback
-        };
+      if (isFailFastPollError(error) || !isTransientPollError(error)) {
+        throw error;
       }
     }
     await options.clock.sleep(options.pollIntervalMs);
@@ -30409,17 +30494,26 @@ async function waitForNewDeployment(options) {
   throw new ActionError("Timed out waiting for deployment", "timeout", seen);
 }
 async function waitForDeploymentId(options) {
-  const deadline = options.clock.now() + options.timeoutMs;
+  const deadline = resolveDeadline(options.clock, options.timeoutMs, options.deadline);
   while (options.clock.now() <= deadline) {
-    const deployments = await options.list();
-    const match = deployments.find((item) => item.deploymentId === options.deploymentId);
-    if (match) {
-      const status = (match.status ?? "").toLowerCase();
-      if (SUCCESS.has(status)) {
-        return match;
+    try {
+      const deployments = await options.list();
+      const match = deployments.find((item) => item.deploymentId === options.deploymentId);
+      if (match) {
+        const status = (match.status ?? "").toLowerCase();
+        if (SUCCESS.has(status)) {
+          return match;
+        }
+        if (FAILURE.has(status)) {
+          throw new ActionError(`Deployment ${match.deploymentId} failed`, "failed", match);
+        }
       }
-      if (FAILURE.has(status)) {
-        throw new ActionError(`Deployment ${match.deploymentId} failed`, "failed", match);
+    } catch (error) {
+      if (error instanceof ActionError && error.status === "failed" && !isTransientPollError(error)) {
+        throw error;
+      }
+      if (isFailFastPollError(error) || !isTransientPollError(error)) {
+        throw error;
       }
     }
     await options.clock.sleep(options.pollIntervalMs);
@@ -30825,50 +30919,36 @@ var import_promises = require("node:fs/promises");
 
 // src/wait/swarm.ts
 var SWARM_TASK_NAME = /^(.+)\.(\d+)\.([A-Za-z0-9_-]+)$/;
-async function snapshotSwarm(client, appName, serverId) {
-  const containers = await listRolloutContainers(client, appName, serverId);
-  return {
-    containers,
-    taskIds: containers.map(taskKey).filter((value) => value.length > 0)
-  };
+var IN_PROGRESS_STATES = /* @__PURE__ */ new Set(["updating", "rollback_started"]);
+var FAILURE_STATES = /* @__PURE__ */ new Set(["paused", "rollback_completed", "rollback_paused"]);
+async function snapshotSwarm(client, appName, serverId, options) {
+  try {
+    const containers = await listRolloutContainers(client, appName, serverId);
+    const desired = parseSwarmServices(options?.swarmServices);
+    const services = (options?.verification ?? "service") === "service" ? await snapshotServices(client, appName, serverId, desired, containers) : [];
+    return {
+      containers,
+      taskIds: containers.map(taskKey).filter((value) => value.length > 0),
+      services
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    options?.log?.warning(`Swarm pre-deploy snapshot failed: ${message}`);
+    return { containers: [], taskIds: [], services: [], snapshotFailed: true };
+  }
 }
 async function waitForSwarmRollout(options) {
-  const deadline = options.clock.now() + options.timeoutMs;
-  const desired = parseSwarmServices(options.swarmServices);
-  let stableSince;
-  let last = [];
-  while (options.clock.now() <= deadline) {
-    last = await listRolloutContainers(options.client, options.appName, options.serverId);
-    const scoped = filterServices(last, desired, options.appName);
-    const evaluation = evaluateRollout(scoped, options.previous, desired, options.appName);
-    if (evaluation.rolledBack) {
-      throw new ActionError(evaluation.reason ?? "Swarm rollout rolled back", "rolled-back", scoped);
+  const verification = options.verification ?? "service";
+  switch (verification) {
+    case "service":
+      return waitForServiceRollout(options);
+    case "tasks":
+      return waitForTaskRollout(options);
+    default: {
+      const exhaustive = verification;
+      throw new ActionError(`Unsupported rollout verification: ${String(exhaustive)}`);
     }
-    if (evaluation.stable) {
-      if (options.expectedImage) {
-        const inspected = await assertExpectedImage(
-          options.client,
-          options.expectedImage,
-          options.appName,
-          options.serverId,
-          desired
-        );
-        if (!inspected) {
-          stableSince = void 0;
-          await options.clock.sleep(options.pollIntervalMs);
-          continue;
-        }
-      }
-      stableSince ??= options.clock.now();
-      if (options.clock.now() - stableSince >= options.stableSeconds * 1e3) {
-        return scoped;
-      }
-    } else {
-      stableSince = void 0;
-    }
-    await options.clock.sleep(options.pollIntervalMs);
   }
-  throw new ActionError("Timed out waiting for Swarm rollout", "timeout", last);
 }
 async function listRolloutContainers(client, appName, serverId) {
   const stack = await client.listStackContainers(appName, serverId);
@@ -30885,6 +30965,21 @@ function parseSwarmServices(value) {
       replicas: replicas && Number.isInteger(Number(replicas)) ? Number(replicas) : void 0
     };
   });
+}
+function parseExpectedImageServices(value, swarmServices) {
+  const selected = parseList(value);
+  if (selected.length === 0) {
+    return void 0;
+  }
+  if (swarmServices.length > 0) {
+    const allowed = new Set(swarmServices.map((item) => item.name));
+    for (const name of selected) {
+      if (!allowed.has(name)) {
+        throw new ActionError(`expected-image-services entry ${name} is not in swarm-services`);
+      }
+    }
+  }
+  return selected;
 }
 function parseSwarmServiceName(value, appName) {
   if (!value) {
@@ -30943,6 +31038,271 @@ function evaluateRollout(current, previous, desired = [], appName) {
   }
   return { stable: true, rolledBack: false };
 }
+function imageMatches(actual, expected) {
+  if (!actual || isImageId(actual)) {
+    return false;
+  }
+  const expectedDigest = digestOf(expected);
+  if (expectedDigest) {
+    return digestOf(actual) === expectedDigest;
+  }
+  if (actual === expected) {
+    return true;
+  }
+  return stripDigest(actual) === expected;
+}
+function extractContainerImage(config) {
+  if (isRecord(config.Config)) {
+    const nested = stringField(config.Config, "Image", "image");
+    if (nested && !isImageId(nested)) {
+      return nested;
+    }
+  }
+  if (isRecord(config.config)) {
+    const nested = stringField(config.config, "Image", "image");
+    if (nested && !isImageId(nested)) {
+      return nested;
+    }
+  }
+  const direct = stringField(config, "image");
+  if (direct && !isImageId(direct)) {
+    return direct;
+  }
+  return void 0;
+}
+function extractServiceImage(inspect) {
+  const spec = isRecord(inspect.Spec) ? inspect.Spec : isRecord(inspect.spec) ? inspect.spec : void 0;
+  if (!spec) {
+    return void 0;
+  }
+  const taskTemplate = isRecord(spec.TaskTemplate) ? spec.TaskTemplate : isRecord(spec.taskTemplate) ? spec.taskTemplate : void 0;
+  if (!taskTemplate) {
+    return void 0;
+  }
+  const containerSpec = isRecord(taskTemplate.ContainerSpec) ? taskTemplate.ContainerSpec : isRecord(taskTemplate.containerSpec) ? taskTemplate.containerSpec : void 0;
+  if (!containerSpec) {
+    return void 0;
+  }
+  const image = stringField(containerSpec, "Image", "image");
+  return image && !isImageId(image) ? image : void 0;
+}
+async function waitForServiceRollout(options) {
+  const deadline = resolveDeadline(options.clock, options.timeoutMs, options.deadline);
+  const desired = parseSwarmServices(options.swarmServices);
+  const imageServices = parseExpectedImageServices(options.expectedImageServices, desired);
+  const previousByName = new Map(options.previous.services.map((item) => [item.name, item]));
+  const progress = /* @__PURE__ */ new Map();
+  let stableSince;
+  let last = [];
+  let lastMismatch;
+  while (options.clock.now() <= deadline) {
+    try {
+      last = await listRolloutContainers(options.client, options.appName, options.serverId);
+      const services = resolveDesiredServices(desired, last, options.appName);
+      if (services.length === 0) {
+        stableSince = void 0;
+        await options.clock.sleep(options.pollIntervalMs);
+        continue;
+      }
+      let allStable = true;
+      lastMismatch = void 0;
+      for (const service of services) {
+        const inspect = await inspectService(options.client, options.appName, service.name, options.serverId);
+        if (!inspect) {
+          allStable = false;
+          continue;
+        }
+        const state = (inspect.updateState ?? "").toLowerCase();
+        const tracker = progress.get(service.name) ?? {
+          sawUpdating: false,
+          sawStateChange: false,
+          sawVersionChange: false,
+          sawImageChange: false
+        };
+        const snapshot = previousByName.get(service.name);
+        if (IN_PROGRESS_STATES.has(state)) {
+          tracker.sawUpdating = true;
+        }
+        if (snapshot?.updateState !== void 0 && inspect.updateState !== snapshot.updateState) {
+          tracker.sawStateChange = true;
+        }
+        if (snapshot?.versionIndex !== void 0 && inspect.versionIndex !== void 0 && inspect.versionIndex !== snapshot.versionIndex) {
+          tracker.sawVersionChange = true;
+        }
+        if (snapshot?.image && inspect.image && inspect.image !== snapshot.image) {
+          tracker.sawImageChange = true;
+        }
+        progress.set(service.name, tracker);
+        const updateStarted = tracker.sawUpdating || tracker.sawStateChange || tracker.sawVersionChange || tracker.sawImageChange;
+        const staleUnchanged = snapshot !== void 0 && snapshot.versionIndex === inspect.versionIndex && (snapshot.updateState ?? "") === (inspect.updateState ?? "");
+        if (FAILURE_STATES.has(state)) {
+          if (!updateStarted || staleUnchanged) {
+            allStable = false;
+            continue;
+          }
+          throw new ActionError(
+            `Swarm service ${service.name} update ${state}`,
+            "rolled-back",
+            inspect
+          );
+        }
+        if (IN_PROGRESS_STATES.has(state) || state !== "" && state !== "completed") {
+          allStable = false;
+          continue;
+        }
+        const replicas = service.replicas ?? inspect.replicas;
+        const running = last.filter(
+          (item) => swarmServiceName(item, options.appName) === service.name && isRunning(item)
+        );
+        if (replicas !== void 0 && replicas > 0 && running.length !== replicas) {
+          allStable = false;
+          continue;
+        }
+        if (running.length === 0) {
+          allStable = false;
+          continue;
+        }
+        const checkImage = Boolean(options.expectedImage) && (imageServices === void 0 || imageServices.includes(service.name));
+        if (checkImage && options.expectedImage) {
+          if (!inspect.image || !imageMatches(inspect.image, options.expectedImage)) {
+            allStable = false;
+            lastMismatch = `Service ${service.name} image ${inspect.image ?? "unknown"} does not match ${options.expectedImage}`;
+            continue;
+          }
+        }
+        const requireProgress = (options.requireProgress ?? true) && !options.previous.snapshotFailed;
+        if (requireProgress && !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage)) {
+          allStable = false;
+          continue;
+        }
+      }
+      if (allStable) {
+        stableSince ??= options.clock.now();
+        if (options.clock.now() - stableSince >= options.stableSeconds * 1e3) {
+          return filterServices(last, services, options.appName);
+        }
+      } else {
+        stableSince = void 0;
+      }
+    } catch (error) {
+      if (error instanceof ActionError && error.status === "rolled-back") {
+        throw error;
+      }
+      if (isFailFastPollError(error) || !isTransientPollError(error)) {
+        throw error;
+      }
+      stableSince = void 0;
+    }
+    await options.clock.sleep(options.pollIntervalMs);
+  }
+  if (lastMismatch) {
+    throw new ActionError(lastMismatch, "timeout", last);
+  }
+  throw new ActionError("Timed out waiting for Swarm rollout", "timeout", last);
+}
+async function waitForTaskRollout(options) {
+  const deadline = resolveDeadline(options.clock, options.timeoutMs, options.deadline);
+  const desired = parseSwarmServices(options.swarmServices);
+  const imageServices = parseExpectedImageServices(options.expectedImageServices, desired);
+  const imageDesired = imageServices === void 0 ? desired : imageServices.map((name) => desired.find((item) => item.name === name) ?? { name });
+  let stableSince;
+  let last = [];
+  let lastMismatch;
+  while (options.clock.now() <= deadline) {
+    try {
+      last = await listRolloutContainers(options.client, options.appName, options.serverId);
+      const scoped = filterServices(last, desired, options.appName);
+      const evaluation = evaluateRollout(scoped, options.previous, desired, options.appName);
+      if (evaluation.rolledBack) {
+        throw new ActionError(evaluation.reason ?? "Swarm rollout rolled back", "rolled-back", scoped);
+      }
+      if (evaluation.stable) {
+        if (options.expectedImage) {
+          const inspected = await assertExpectedImage(
+            options.client,
+            options.expectedImage,
+            options.appName,
+            options.serverId,
+            imageDesired.length > 0 ? imageDesired : desired
+          );
+          if (!inspected.ready) {
+            stableSince = void 0;
+            lastMismatch = inspected.reason;
+            await options.clock.sleep(options.pollIntervalMs);
+            continue;
+          }
+        }
+        lastMismatch = void 0;
+        stableSince ??= options.clock.now();
+        if (options.clock.now() - stableSince >= options.stableSeconds * 1e3) {
+          return scoped;
+        }
+      } else {
+        stableSince = void 0;
+      }
+    } catch (error) {
+      if (error instanceof ActionError && error.status === "rolled-back") {
+        throw error;
+      }
+      if (isFailFastPollError(error) || !isTransientPollError(error)) {
+        throw error;
+      }
+      stableSince = void 0;
+    }
+    await options.clock.sleep(options.pollIntervalMs);
+  }
+  if (lastMismatch) {
+    throw new ActionError(lastMismatch, "timeout", last);
+  }
+  throw new ActionError("Timed out waiting for Swarm rollout", "timeout", last);
+}
+async function snapshotServices(client, appName, serverId, desired, containers) {
+  const services = resolveDesiredServices(desired, containers, appName);
+  const snapshots = [];
+  for (const service of services) {
+    const inspect = await inspectService(client, appName, service.name, serverId);
+    if (!inspect) {
+      continue;
+    }
+    snapshots.push({
+      name: service.name,
+      versionIndex: inspect.versionIndex,
+      updateState: inspect.updateState,
+      image: inspect.image,
+      replicas: inspect.replicas
+    });
+  }
+  return snapshots;
+}
+async function inspectService(client, appName, serviceName, serverId) {
+  const target = swarmServiceTarget(appName, serviceName);
+  try {
+    const payload = unwrapPayload(await client.getInspect(target, serverId));
+    const record = Array.isArray(payload) ? payload.find(isRecord) : isRecord(payload) ? payload : void 0;
+    if (!record) {
+      return void 0;
+    }
+    const image = extractServiceImage(record) ?? extractContainerImage(record);
+    if (!image && !isRecord(record.Spec) && !isRecord(record.spec) && !record.UpdateStatus && !record.Version) {
+      return void 0;
+    }
+    return {
+      name: serviceName,
+      versionIndex: extractVersionIndex(record),
+      updateState: extractUpdateState(record),
+      image,
+      replicas: extractReplicas(record)
+    };
+  } catch (error) {
+    if (isFailFastPollError(error)) {
+      throw error;
+    }
+    if (isTransientPollError(error) || isMissingInspect(error)) {
+      return void 0;
+    }
+    throw error;
+  }
+}
 async function assertExpectedImage(client, expectedImage, appName, serverId, desired) {
   const dockerContainers = filterServices(
     await client.listMatchingContainers(appName, "stack", serverId),
@@ -30950,45 +31310,91 @@ async function assertExpectedImage(client, expectedImage, appName, serverId, des
     appName
   ).filter(isDockerRunning);
   if (dockerContainers.length === 0) {
-    return false;
+    return { ready: false };
   }
   for (const container of dockerContainers) {
     const containerId = dockerContainerId(container);
     if (!containerId) {
-      throw new ActionError(
-        "Unable to inspect Swarm images: running container is missing a Docker container id",
-        "rolled-back",
-        container
-      );
+      return { ready: false, reason: "Unable to inspect Swarm images: running container is missing a Docker container id" };
     }
     let config;
     try {
       config = await client.getContainerConfig(containerId, serverId);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new ActionError(
-        `Unable to inspect container ${containerId}: ${message}`,
-        "rolled-back",
-        container
-      );
+      if (isFailFastPollError(error)) {
+        throw error;
+      }
+      if (isTransientPollError(error) || isMissingInspect(error)) {
+        return { ready: false };
+      }
+      throw error;
     }
-    const image = extractImage(config);
-    const digest = extractDigest(config);
-    if (!image && !digest) {
-      throw new ActionError(
-        `Container ${containerId} inspect did not return an image`,
-        "rolled-back",
-        config
-      );
+    const image = extractContainerImage(config);
+    if (!image) {
+      return { ready: false, reason: `Container ${containerId} inspect did not return Config.Image` };
     }
-    if (!imageMatches(image, expectedImage, digest)) {
-      throw new ActionError(
-        `Container ${containerId} image ${image ?? digest ?? "unknown"} does not match ${expectedImage}`,
-        "rolled-back"
-      );
+    if (!imageMatches(image, expectedImage)) {
+      return {
+        ready: false,
+        reason: `Container ${containerId} image ${image} does not match ${expectedImage}`
+      };
     }
   }
-  return true;
+  return { ready: true };
+}
+function hasObservedProgress(tracker, inspect, expectedImage, checkImage) {
+  if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange) {
+    return true;
+  }
+  if (checkImage && expectedImage && digestOf(expectedImage) && inspect.image && imageMatches(inspect.image, expectedImage)) {
+    return (inspect.updateState ?? "completed").toLowerCase() === "completed" || !inspect.updateState;
+  }
+  return false;
+}
+function resolveDesiredServices(desired, containers, appName) {
+  if (desired.length > 0) {
+    return desired;
+  }
+  return inferServices(containers, appName).filter((item) => item.name.length > 0);
+}
+function swarmServiceTarget(appName, serviceName) {
+  if (serviceName.startsWith(`${appName}_`)) {
+    return serviceName;
+  }
+  return `${appName}_${serviceName}`;
+}
+function extractVersionIndex(record) {
+  if (isRecord(record.Version)) {
+    return numberField(record.Version, "Index", "index");
+  }
+  if (isRecord(record.version)) {
+    return numberField(record.version, "Index", "index");
+  }
+  return void 0;
+}
+function extractUpdateState(record) {
+  if (isRecord(record.UpdateStatus)) {
+    return stringField(record.UpdateStatus, "State", "state");
+  }
+  if (isRecord(record.updateStatus)) {
+    return stringField(record.updateStatus, "State", "state");
+  }
+  return void 0;
+}
+function extractReplicas(record) {
+  const spec = isRecord(record.Spec) ? record.Spec : isRecord(record.spec) ? record.spec : void 0;
+  if (!spec) {
+    return void 0;
+  }
+  const mode = isRecord(spec.Mode) ? spec.Mode : isRecord(spec.mode) ? spec.mode : void 0;
+  if (!mode) {
+    return void 0;
+  }
+  const replicated = isRecord(mode.Replicated) ? mode.Replicated : isRecord(mode.replicated) ? mode.replicated : void 0;
+  if (!replicated) {
+    return void 0;
+  }
+  return numberField(replicated, "Replicas", "replicas");
 }
 function dockerContainerId(container) {
   const explicit = stringField(container, "containerId", "ContainerId", "Id", "ID");
@@ -31000,49 +31406,25 @@ function dockerContainerId(container) {
   }
   return container.containerId || void 0;
 }
-function extractImage(config) {
-  const direct = stringField(config, "image", "Image");
-  if (direct) {
-    return direct;
-  }
-  if (isRecord(config.Config)) {
-    return stringField(config.Config, "Image", "image");
-  }
-  if (isRecord(config.config)) {
-    return stringField(config.config, "Image", "image");
-  }
-  return void 0;
-}
-function extractDigest(config) {
-  const direct = stringField(config, "digest", "Digest", "imageDigest", "ImageID");
-  if (direct?.includes("sha256:")) {
-    return direct.slice(direct.indexOf("sha256:"));
-  }
-  if (isRecord(config.Config)) {
-    const nested = stringField(config.Config, "Image", "ImageID");
-    if (nested?.includes("sha256:")) {
-      return nested.slice(nested.indexOf("sha256:"));
-    }
-  }
-  return void 0;
-}
-function imageMatches(actual, expected, digest) {
-  if (!actual && !digest) {
-    return false;
-  }
-  if (actual === expected) {
-    return true;
-  }
-  const expectedDigest = digestOf(expected);
-  const actualDigest = digestOf(actual) ?? digestOf(digest);
-  return Boolean(expectedDigest && actualDigest && expectedDigest === actualDigest);
-}
 function digestOf(value) {
   if (!value) {
     return void 0;
   }
   const index = value.indexOf("sha256:");
   return index >= 0 ? value.slice(index) : void 0;
+}
+function stripDigest(value) {
+  const index = value.indexOf("@sha256:");
+  return index >= 0 ? value.slice(0, index) : value;
+}
+function isImageId(value) {
+  return value.startsWith("sha256:") || /^[a-f0-9]{64}$/i.test(value);
+}
+function isMissingInspect(error) {
+  if (error instanceof ActionError) {
+    return error.message.toLowerCase().includes("unexpected") || error.message.toLowerCase().includes("not found");
+  }
+  return false;
 }
 function isRunning(container) {
   const state = container.currentState ?? "";
@@ -31267,7 +31649,8 @@ async function createCompose(ctx) {
         createEnvFile: ctx.inputs.createEnvFile ?? true
       });
     }
-    return createdResult("compose", composeId, created, appName);
+    const result = createdResult("compose", composeId, created, appName);
+    return { ...result, created: true, result: { created: true, compose: created } };
   });
 }
 async function ensureCompose(ctx) {
@@ -31288,11 +31671,16 @@ async function ensureCompose(ctx) {
       resourceType: "compose",
       resourceId: existing.composeId,
       appName: existing.appName,
-      result: existing,
+      created: false,
+      result: { created: false, compose: existing },
       message: "Compose already exists"
     });
   }
-  return createCompose(ctx);
+  const created = await createCompose(ctx);
+  if (created.status === "dry-run") {
+    return created;
+  }
+  return { ...created, created: true };
 }
 function needsComposeUpdate(ctx) {
   return Boolean(
@@ -31356,7 +31744,11 @@ async function deployCompose(ctx) {
   });
   return mutate(ctx, { procedure, body }, async () => {
     const previous = deploymentIds(await ctx.client.listComposeDeployments(compose.composeId));
-    const swarmBefore = ctx.inputs.verifySwarmRollout ? await snapshotSwarm(ctx.client, compose.appName, compose.serverId ?? ctx.inputs.serverId) : void 0;
+    const swarmBefore = ctx.inputs.verifySwarmRollout ? await snapshotSwarm(ctx.client, compose.appName, compose.serverId ?? ctx.inputs.serverId, {
+      swarmServices: ctx.inputs.swarmServices,
+      verification: ctx.inputs.rolloutVerification,
+      log: ctx.log
+    }) : void 0;
     await ctx.client.trigger(procedure, body);
     if (!ctx.inputs.wait) {
       return success({
@@ -31366,6 +31758,7 @@ async function deployCompose(ctx) {
         result: { triggered: true }
       });
     }
+    const deadline = ctx.clock.now() + timeoutMs(ctx.inputs);
     try {
       const deployment = await waitForNewDeployment({
         client: ctx.client,
@@ -31374,6 +31767,7 @@ async function deployCompose(ctx) {
         timeoutMs: timeoutMs(ctx.inputs),
         pollIntervalMs: pollMs(ctx.inputs),
         clock: ctx.clock,
+        deadline,
         fallbackStatus: async () => (await ctx.client.getCompose(compose.composeId)).composeStatus,
         fallbackSuccess: ["done", "idle"],
         fallbackFailure: ["error"]
@@ -31383,13 +31777,17 @@ async function deployCompose(ctx) {
           client: ctx.client,
           appName: compose.appName,
           serverId: compose.serverId ?? ctx.inputs.serverId,
-          previous: swarmBefore ?? { containers: [], taskIds: [] },
+          previous: swarmBefore ?? { containers: [], taskIds: [], services: [] },
           expectedImage: ctx.inputs.expectedImage,
+          expectedImageServices: ctx.inputs.expectedImageServices,
           swarmServices: ctx.inputs.swarmServices,
+          verification: ctx.inputs.rolloutVerification,
+          requireProgress: true,
           stableSeconds: ctx.inputs.rolloutStableSeconds,
           timeoutMs: timeoutMs(ctx.inputs),
           pollIntervalMs: pollMs(ctx.inputs),
-          clock: ctx.clock
+          clock: ctx.clock,
+          deadline
         });
       }
       if (ctx.inputs.healthUrl) {
@@ -31928,14 +32326,21 @@ async function deploymentLogs(ctx) {
 }
 async function verifyRollout(ctx) {
   const appName = requireValue(ctx.inputs.appName ?? ctx.target.appName, "app-name is required");
-  const previous = await snapshotSwarm(ctx.client, appName, ctx.inputs.serverId ?? ctx.target.serverId);
+  const previous = await snapshotSwarm(ctx.client, appName, ctx.inputs.serverId ?? ctx.target.serverId, {
+    swarmServices: ctx.inputs.swarmServices,
+    verification: ctx.inputs.rolloutVerification,
+    log: ctx.log
+  });
   const containers = await waitForSwarmRollout({
     client: ctx.client,
     appName,
     serverId: ctx.inputs.serverId ?? ctx.target.serverId,
-    previous: { containers: [], taskIds: [] },
+    previous,
     expectedImage: ctx.inputs.expectedImage,
+    expectedImageServices: ctx.inputs.expectedImageServices,
     swarmServices: ctx.inputs.swarmServices,
+    verification: ctx.inputs.rolloutVerification,
+    requireProgress: false,
     stableSeconds: ctx.inputs.rolloutStableSeconds,
     timeoutMs: timeoutMs(ctx.inputs),
     pollIntervalMs: pollMs(ctx.inputs),
@@ -31996,7 +32401,29 @@ async function generateDomain(ctx) {
     appName,
     serverId: ctx.inputs.serverId ?? ctx.target.serverId
   });
-  return success({ resourceType: "domain", appName, result });
+  const host = generatedHost(result);
+  return success({
+    resourceType: "domain",
+    appName,
+    host,
+    url: host ? `https://${host}` : void 0,
+    result
+  });
+}
+function generatedHost(result) {
+  if (typeof result === "string" && result.trim() !== "") {
+    return result.replace(/^https?:\/\//, "");
+  }
+  if (typeof result === "object" && result !== null) {
+    const record = result;
+    for (const key of ["host", "domain", "url"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "") {
+        return value.replace(/^https?:\/\//, "");
+      }
+    }
+  }
+  return void 0;
 }
 async function createDomain(ctx) {
   const host = requireValue(ctx.inputs.host, "host is required");

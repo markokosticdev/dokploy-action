@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { DokployClient } from "../../src/client/dokploy.js";
+import { HttpError } from "../../src/errors.js";
 import type { ContainerRecord } from "../../src/types.js";
 import {
   evaluateRollout,
   imageMatches,
   parseSwarmServiceName,
+  snapshotSwarm,
   waitForSwarmRollout,
 } from "../../src/wait/swarm.js";
 
@@ -16,6 +18,22 @@ function container(partial: Partial<ContainerRecord> & { containerId: string }):
   };
 }
 
+function serviceInspect(partial: {
+  version?: number;
+  state?: string;
+  replicas?: number;
+  image?: string;
+}): Record<string, unknown> {
+  return {
+    Version: { Index: partial.version ?? 2 },
+    UpdateStatus: { State: partial.state ?? "completed" },
+    Spec: {
+      Mode: { Replicated: { Replicas: partial.replicas ?? 1 } },
+      TaskTemplate: { ContainerSpec: { Image: partial.image ?? "ghcr.io/acme/web:2" } },
+    },
+  };
+}
+
 describe("swarm rollout evaluation", () => {
   it("treats running tasks as stable when replica counts match", () => {
     const result = evaluateRollout(
@@ -23,7 +41,7 @@ describe("swarm rollout evaluation", () => {
         container({ containerId: "new-1", serviceName: "web" }),
         container({ containerId: "new-2", serviceName: "web" }),
       ],
-      { containers: [container({ containerId: "old", serviceName: "web" })], taskIds: ["old"] },
+      { containers: [container({ containerId: "old", serviceName: "web" })], taskIds: ["old"], services: [] },
       [{ name: "web", replicas: 2 }],
     );
     expect(result.stable).toBe(true);
@@ -57,7 +75,7 @@ describe("swarm rollout evaluation", () => {
           serviceName: "shop_webhook.1.v2q7t4uvwx",
         }),
       ],
-      { containers: [], taskIds: [] },
+      { containers: [], taskIds: [], services: [] },
       [
         { name: "web", replicas: 2 },
         { name: "worker", replicas: 1 },
@@ -73,7 +91,7 @@ describe("swarm rollout evaluation", () => {
         container({ containerId: "old", currentState: "Running 1 minute ago" }),
         container({ containerId: "new", currentState: "Failed 2 seconds ago", error: "task failed" }),
       ],
-      { containers: [container({ containerId: "old" })], taskIds: ["old"] },
+      { containers: [container({ containerId: "old" })], taskIds: ["old"], services: [] },
     );
     expect(result.rolledBack).toBe(true);
   });
@@ -81,27 +99,24 @@ describe("swarm rollout evaluation", () => {
   it("fails when a new task error mentions rollback", () => {
     const result = evaluateRollout(
       [container({ containerId: "new", currentState: "Shutdown", error: "rollback: update paused" })],
-      { containers: [], taskIds: [] },
+      { containers: [], taskIds: [], services: [] },
     );
     expect(result.rolledBack).toBe(true);
   });
 
-  it("matches images exactly or by digest", () => {
+  it("matches images exactly or by digest and never from ImageID", () => {
     expect(imageMatches("ghcr.io/acme/web:2", "ghcr.io/acme/web:2")).toBe(true);
     expect(imageMatches("ghcr.io/acme/web:2", "web:2")).toBe(false);
     expect(imageMatches(undefined, "ghcr.io/acme/web:2")).toBe(false);
-    expect(
-      imageMatches(
-        "ghcr.io/acme/web@sha256:abc",
-        "ghcr.io/acme/web@sha256:abc",
-      ),
-    ).toBe(true);
-    expect(imageMatches("ghcr.io/acme/web:2", "ignored", "sha256:abc")).toBe(false);
+    expect(imageMatches("ghcr.io/acme/web@sha256:abc", "ghcr.io/acme/web@sha256:abc")).toBe(true);
+    expect(imageMatches("ghcr.io/acme/web:2", "ghcr.io/acme/web@sha256:abc")).toBe(false);
     expect(imageMatches("ghcr.io/acme/web@sha256:abc", "other@sha256:abc")).toBe(true);
+    expect(imageMatches("sha256:abc", "ghcr.io/acme/web@sha256:abc")).toBe(false);
+    expect(imageMatches("ghcr.io/acme/web:2@sha256:abcd", "ghcr.io/acme/web:2")).toBe(true);
   });
 });
 
-describe("waitForSwarmRollout", () => {
+describe("waitForSwarmRollout tasks mode", () => {
   it("succeeds when running tasks match the expected image", async () => {
     const client = swarmClient({
       tasks: [{ containerId: "task_new", currentState: "Running 1s", image: "ghcr.io/acme/web:2", serviceName: "web" }],
@@ -115,14 +130,15 @@ describe("waitForSwarmRollout", () => {
           serviceName: "web",
         },
       ],
-      config: { Config: { Image: "ghcr.io/acme/web:2" } },
+      config: { Config: { Image: "ghcr.io/acme/web:2" }, Image: "sha256:deadbeef" },
     });
     const result = await waitForSwarmRollout({
       client,
       appName: "web",
-      previous: { containers: [], taskIds: ["task_old"] },
+      previous: { containers: [], taskIds: ["task_old"], services: [] },
       expectedImage: "ghcr.io/acme/web:2",
       swarmServices: "web:1",
+      verification: "tasks",
       stableSeconds: 0,
       timeoutMs: 5_000,
       pollIntervalMs: 1,
@@ -169,8 +185,9 @@ describe("waitForSwarmRollout", () => {
     const result = await waitForSwarmRollout({
       client,
       appName: "shop",
-      previous: { containers: [], taskIds: [] },
+      previous: { containers: [], taskIds: [], services: [] },
       swarmServices: "web:2,worker:1",
+      verification: "tasks",
       stableSeconds: 0,
       timeoutMs: 5_000,
       pollIntervalMs: 1,
@@ -215,9 +232,10 @@ describe("waitForSwarmRollout", () => {
       waitForSwarmRollout({
         client,
         appName: "shop",
-        previous: { containers: [], taskIds: [] },
+        previous: { containers: [], taskIds: [], services: [] },
         expectedImage: "ghcr.io/acme/web:2",
         swarmServices: "web:1",
+        verification: "tasks",
         stableSeconds: 0,
         timeoutMs: 5_000,
         pollIntervalMs: 1,
@@ -244,21 +262,22 @@ describe("waitForSwarmRollout", () => {
           state: "running",
         },
       ],
-      config: {},
+      config: { Image: "sha256:deadbeef" },
     });
     await expect(
       waitForSwarmRollout({
         client,
         appName: "shop",
-        previous: { containers: [], taskIds: [] },
+        previous: { containers: [], taskIds: [], services: [] },
         expectedImage: "ghcr.io/acme/web:2",
         swarmServices: "web:1",
+        verification: "tasks",
         stableSeconds: 0,
-        timeoutMs: 5_000,
+        timeoutMs: 5,
         pollIntervalMs: 1,
         clock: advancingClock(),
       }),
-    ).rejects.toMatchObject({ status: "rolled-back" });
+    ).rejects.toMatchObject({ status: "timeout" });
   });
 
   it("does not succeed from stack task images when no Docker containers can be inspected", async () => {
@@ -278,9 +297,10 @@ describe("waitForSwarmRollout", () => {
       waitForSwarmRollout({
         client,
         appName: "shop",
-        previous: { containers: [], taskIds: [] },
+        previous: { containers: [], taskIds: [], services: [] },
         expectedImage: "ghcr.io/acme/web:2",
         swarmServices: "web:1",
+        verification: "tasks",
         stableSeconds: 0,
         timeoutMs: 3,
         pollIntervalMs: 1,
@@ -289,7 +309,7 @@ describe("waitForSwarmRollout", () => {
     ).rejects.toMatchObject({ status: "timeout" });
   });
 
-  it("fails rolled-back on image mismatch", async () => {
+  it("keeps polling on image mismatch and times out instead of rolling back immediately", async () => {
     const client = swarmClient({
       tasks: [{ containerId: "task_new", currentState: "Running 1s", image: "ghcr.io/acme/web:1", serviceName: "web" }],
       containers: [{ containerId: "ctr_new", state: "running", serviceName: "web", image: "ghcr.io/acme/web:1" }],
@@ -299,14 +319,15 @@ describe("waitForSwarmRollout", () => {
       waitForSwarmRollout({
         client,
         appName: "web",
-        previous: { containers: [], taskIds: [] },
+        previous: { containers: [], taskIds: [], services: [] },
         expectedImage: "ghcr.io/acme/web:2",
+        verification: "tasks",
         stableSeconds: 0,
-        timeoutMs: 5_000,
+        timeoutMs: 5,
         pollIntervalMs: 1,
         clock: advancingClock(),
       }),
-    ).rejects.toMatchObject({ status: "rolled-back" });
+    ).rejects.toMatchObject({ status: "timeout" });
   });
 
   it("fails rolled-back when a new task is rejected", async () => {
@@ -319,7 +340,8 @@ describe("waitForSwarmRollout", () => {
       waitForSwarmRollout({
         client,
         appName: "web",
-        previous: { containers: [], taskIds: ["task_old"] },
+        previous: { containers: [], taskIds: ["task_old"], services: [] },
+        verification: "tasks",
         stableSeconds: 0,
         timeoutMs: 5_000,
         pollIntervalMs: 1,
@@ -338,13 +360,505 @@ describe("waitForSwarmRollout", () => {
       waitForSwarmRollout({
         client,
         appName: "web",
-        previous: { containers: [], taskIds: [] },
+        previous: { containers: [], taskIds: [], services: [] },
+        verification: "tasks",
         stableSeconds: 0,
         timeoutMs: 2,
         pollIntervalMs: 1,
         clock: advancingClock(),
       }),
     ).rejects.toMatchObject({ status: "timeout" });
+  });
+});
+
+describe("waitForSwarmRollout service mode", () => {
+  it("succeeds after a version bump when the service is completed and healthy", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspect: serviceInspect({ version: 8, state: "completed", replicas: 1, image: "ghcr.io/acme/web:2" }),
+    });
+    const result = await waitForSwarmRollout({
+      client,
+      appName: "shop",
+      previous: {
+        containers: [],
+        taskIds: ["task_old"],
+        services: [{ name: "web", versionIndex: 7, updateState: "completed", image: "ghcr.io/acme/web:1" }],
+      },
+      expectedImage: "ghcr.io/acme/web:2",
+      swarmServices: "web:1",
+      verification: "service",
+      stableSeconds: 0,
+      timeoutMs: 5_000,
+      pollIntervalMs: 1,
+      clock: advancingClock(),
+    });
+    expect(result).toHaveLength(1);
+  });
+
+  it("keeps polling a stale pre-deploy paused state until the update starts", async () => {
+    let polls = 0;
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspectFor: () => {
+        polls += 1;
+        if (polls < 3) {
+          return serviceInspect({ version: 4, state: "paused", image: "ghcr.io/acme/web:1" });
+        }
+        if (polls < 5) {
+          return serviceInspect({ version: 5, state: "updating", image: "ghcr.io/acme/web:2" });
+        }
+        return serviceInspect({ version: 5, state: "completed", image: "ghcr.io/acme/web:2" });
+      },
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 4, updateState: "paused", image: "ghcr.io/acme/web:1" }],
+        },
+        expectedImage: "ghcr.io/acme/web:2",
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("fails paused only after a new update has started", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspectFor: () => serviceInspect({ version: 9, state: "paused", image: "ghcr.io/acme/web:2" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 8, updateState: "completed", image: "ghcr.io/acme/web:1" }],
+        },
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ status: "rolled-back" });
+  });
+
+  it("fails rollback_completed after the update started", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspect: serviceInspect({ version: 11, state: "rollback_completed", image: "ghcr.io/acme/web:1" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 10, updateState: "updating", image: "ghcr.io/acme/web:2" }],
+        },
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ status: "rolled-back" });
+  });
+
+  it("keeps polling while the service is updating or rollback_started", async () => {
+    let polls = 0;
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspectFor: () => {
+        polls += 1;
+        if (polls === 1) {
+          return serviceInspect({ version: 3, state: "updating" });
+        }
+        if (polls === 2) {
+          return serviceInspect({ version: 3, state: "rollback_started" });
+        }
+        return serviceInspect({ version: 3, state: "completed" });
+      },
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 2, updateState: "completed" }],
+        },
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("requires observed progress before treating a completed service as stable", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_old",
+          name: "shop_web.1.task_old",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_old",
+        },
+      ],
+      inspect: serviceInspect({ version: 4, state: "completed", image: "ghcr.io/acme/web:1" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: ["task_old"],
+          services: [{ name: "web", versionIndex: 4, updateState: "completed", image: "ghcr.io/acme/web:1" }],
+        },
+        expectedImage: "ghcr.io/acme/web:1",
+        swarmServices: "web",
+        verification: "service",
+        requireProgress: true,
+        stableSeconds: 0,
+        timeoutMs: 4,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ status: "timeout" });
+  });
+
+  it("accepts a same-digest redeploy that is already healthy", async () => {
+    const digest = "ghcr.io/acme/web@sha256:abc123";
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_old",
+          name: "shop_web.1.task_old",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_old",
+        },
+      ],
+      inspect: serviceInspect({ version: 4, state: "completed", image: digest }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: ["task_old"],
+          services: [{ name: "web", versionIndex: 4, updateState: "completed", image: digest }],
+        },
+        expectedImage: digest,
+        swarmServices: "web",
+        verification: "service",
+        requireProgress: true,
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("polls missing services until the deadline instead of crashing", async () => {
+    const client = serviceClient({
+      tasks: [],
+      inspectFor: () => ({ status: 404, body: { message: "Services not found" } }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: { containers: [], taskIds: [], services: [] },
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 3,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ status: "timeout" });
+  });
+
+  it("treats image mismatch as not stable yet and times out if it persists", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspect: serviceInspect({ version: 6, state: "completed", image: "ghcr.io/acme/web:1" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 5, updateState: "completed", image: "ghcr.io/acme/web:1" }],
+        },
+        expectedImage: "ghcr.io/acme/web:2",
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 4,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ status: "timeout" });
+  });
+
+  it("requires a digest match when expected-image includes sha256", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspect: serviceInspect({ version: 6, state: "completed", image: "ghcr.io/acme/web:2" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 5, updateState: "completed", image: "ghcr.io/acme/web:1" }],
+        },
+        expectedImage: "ghcr.io/acme/web:2@sha256:abcd",
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 4,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ status: "timeout" });
+  });
+
+  it("scopes expected-image checks to expected-image-services", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_web",
+          name: "shop_web.1.task_web",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_web",
+        },
+        {
+          containerId: "task_worker",
+          name: "shop_worker.1.task_worker",
+          currentState: "Running 1s",
+          serviceName: "shop_worker.1.task_worker",
+        },
+      ],
+      inspectFor: (id) => {
+        if (id === "shop_web") {
+          return serviceInspect({ version: 3, image: "ghcr.io/acme/web:2" });
+        }
+        return serviceInspect({ version: 3, image: "ghcr.io/acme/worker:9" });
+      },
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [
+            { name: "web", versionIndex: 2, updateState: "completed" },
+            { name: "worker", versionIndex: 2, updateState: "completed" },
+          ],
+        },
+        expectedImage: "ghcr.io/acme/web:2",
+        expectedImageServices: "web",
+        swarmServices: "web,worker",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(2);
+  });
+
+  it("enforces replicas from the service spec when :N is omitted", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_web_1",
+          name: "shop_web.1.task_web_1",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_web_1",
+        },
+      ],
+      inspect: serviceInspect({ version: 3, replicas: 2, image: "ghcr.io/acme/web:2" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 2, updateState: "completed" }],
+        },
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 4,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ status: "timeout" });
+  });
+
+  it("retries transient inspect errors until the wait timeout", async () => {
+    let polls = 0;
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      listStatus: () => {
+        polls += 1;
+        if (polls === 1) {
+          return { status: 500, body: { message: "Remote command failed" } };
+        }
+        if (polls === 2) {
+          return { status: 400, body: { message: "SSH connection reset" } };
+        }
+        return { status: 200, body: [] };
+      },
+      inspect: serviceInspect({ version: 3, state: "completed" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [],
+          taskIds: [],
+          services: [{ name: "web", versionIndex: 2, updateState: "completed" }],
+        },
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("fails fast on 401 during polling", async () => {
+    const client = serviceClient({
+      tasks: [],
+      listStatus: () => ({ status: 401, body: { message: "unauthorized" } }),
+      inspect: serviceInspect({}),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: { containers: [], taskIds: [], services: [] },
+        swarmServices: "web",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toBeInstanceOf(HttpError);
+  });
+});
+
+describe("snapshotSwarm", () => {
+  it("warns and continues when the pre-deploy snapshot fails", async () => {
+    const warnings: string[] = [];
+    const client = new DokployClient({
+      baseUrl: "https://dokploy.example.com",
+      apiKey: "k",
+      requestTimeoutMs: 1000,
+      retries: 0,
+      allowInsecureHttp: false,
+      fetchImpl: vi.fn<typeof fetch>().mockRejectedValue(new Error("network down")),
+    });
+    const snapshot = await snapshotSwarm(client, "shop", undefined, {
+      verification: "service",
+      swarmServices: "web",
+      log: { warning: (message) => warnings.push(message) },
+    });
+    expect(snapshot.snapshotFailed).toBe(true);
+    expect(warnings[0]).toMatch(/snapshot failed/i);
   });
 });
 
@@ -380,6 +894,57 @@ function swarmClient(options: {
     allowInsecureHttp: false,
     fetchImpl,
   });
+}
+
+function serviceClient(options: {
+  tasks: unknown[];
+  inspect?: Record<string, unknown>;
+  inspectFor?: (containerId: string) => Record<string, unknown> | { status: number; body: unknown };
+  listStatus?: () => { status: number; body: unknown };
+}): DokployClient {
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+    const href = requestUrl(url);
+    if (href.includes("docker.getStackContainersByAppName")) {
+      if (options.listStatus) {
+        const result = options.listStatus();
+        if (result.status !== 200) {
+          return Promise.resolve(json(result.body, result.status));
+        }
+        return Promise.resolve(json(options.tasks));
+      }
+      return Promise.resolve(json(options.tasks));
+    }
+    if (href.includes("docker.getContainersByAppNameMatch")) {
+      return Promise.resolve(json([]));
+    }
+    if (href.includes("docker.getConfig")) {
+      const containerId = new URL(href).searchParams.get("containerId") ?? "";
+      if (options.inspectFor) {
+        const result = options.inspectFor(containerId);
+        if (isStatusBody(result)) {
+          return Promise.resolve(json(result.body, result.status));
+        }
+        return Promise.resolve(json(result));
+      }
+      return Promise.resolve(json(options.inspect ?? {}));
+    }
+    return Promise.resolve(json({}));
+  });
+  return new DokployClient({
+    baseUrl: "https://dokploy.example.com",
+    apiKey: "k",
+    requestTimeoutMs: 1000,
+    retries: 0,
+    allowInsecureHttp: false,
+    fetchImpl,
+  });
+}
+
+function isStatusBody(value: Record<string, unknown> | { status: number; body: unknown }): value is {
+  status: number;
+  body: unknown;
+} {
+  return "status" in value && "body" in value && typeof value.status === "number";
 }
 
 function json(body: unknown, status = 200): Response {

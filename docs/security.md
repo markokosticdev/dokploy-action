@@ -15,7 +15,8 @@ Environment values, refresh tokens, passwords, and API keys are redacted from lo
 - Destructive operations require `confirm-destroy: true` unless `dry-run: true`.
 - Protected compose IDs, application IDs, and app names cannot be mutated.
 - Deploy trigger requests are not retried after they are sent, which avoids duplicate deploys.
-- `401`, `403`, and `404` fail immediately on trigger calls.
+- `401` and `403` fail immediately. Trigger calls also fail immediately on `404`.
+- Deploy wait and Swarm polling retry transient `404` and SSH/remote-command errors until `wait-timeout`.
 
 ## Least privilege
 

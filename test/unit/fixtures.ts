@@ -22,6 +22,7 @@ export function actionInputs(overrides: Partial<ActionInputs> = {}): ActionInput
     failOnError: true,
     allowInsecureHttp: false,
     verifySwarmRollout: false,
+    rolloutVerification: "service",
     rolloutStableSeconds: 30,
     healthTimeout: 30,
     healthExpectedStatus: 200,

@@ -54,10 +54,17 @@ describe("compose-deploy", () => {
       }
       if (href.includes("docker.getConfig")) {
         const containerId = new URL(href).searchParams.get("containerId");
-        if (containerId !== "ctr_new" && containerId !== "ctr_old") {
-          return Promise.resolve(new Response(JSON.stringify({ message: "not a container id" }), { status: 404 }));
+        if (containerId === "web_web") {
+          return json({
+            Version: { Index: deployed ? 8 : 7 },
+            UpdateStatus: { State: "completed" },
+            Spec: {
+              Mode: { Replicated: { Replicas: 1 } },
+              TaskTemplate: { ContainerSpec: { Image: "ghcr.io/acme/web:2" } },
+            },
+          });
         }
-        return json({ Config: { Image: "ghcr.io/acme/web:2" } });
+        return Promise.resolve(new Response(JSON.stringify({ message: "not a service id" }), { status: 404 }));
       }
       if (href.includes("domain.byComposeId")) {
         return json([{ domainId: "d1", host: "web.example.com", https: true }]);
@@ -89,6 +96,7 @@ describe("compose-deploy", () => {
       inputs: actionInputs({
         composeId: "cmp_1",
         verifySwarmRollout: true,
+        rolloutVerification: "service",
         rolloutStableSeconds: 0,
         expectedImage: "ghcr.io/acme/web:2",
         swarmServices: "web:1",
@@ -103,6 +111,83 @@ describe("compose-deploy", () => {
     expect(result.status).toBe("success");
     expect(result.deploymentId).toBe("dep_2");
     expect(result.url).toBe("https://web.example.com");
+  });
+
+  it("shares one wait-timeout deadline across deployment wait and Swarm wait", async () => {
+    let deployed = false;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url, init) => {
+      const href = requestUrl(url);
+      const method = init?.method ?? "GET";
+      if (href.includes("compose.one")) {
+        return json({ composeId: "cmp_1", name: "web", appName: "web", composeStatus: deployed ? "done" : "running" });
+      }
+      if (href.includes("deployment.allByCompose")) {
+        return json(
+          deployed
+            ? [{ deploymentId: "dep_2", status: "done", createdAt: "2026-01-02T00:00:00.000Z" }]
+            : [],
+        );
+      }
+      if (href.includes("compose.deploy") && method === "POST") {
+        deployed = true;
+        return json({});
+      }
+      if (href.includes("docker.getStackContainersByAppName")) {
+        return json([
+          {
+            containerId: "tasknew1",
+            name: "web_web.1.tasknew1",
+            currentState: "Running 1 second ago",
+          },
+        ]);
+      }
+      if (href.includes("docker.getConfig")) {
+        return json({
+          Version: { Index: 2 },
+          UpdateStatus: { State: "updating" },
+          Spec: {
+            Mode: { Replicated: { Replicas: 1 } },
+            TaskTemplate: { ContainerSpec: { Image: "ghcr.io/acme/web:2" } },
+          },
+        });
+      }
+      return json({});
+    });
+
+    let current = 0;
+    const clock: Clock = {
+      now: () => current,
+      sleep: () => {
+        current += 1000;
+        return Promise.resolve();
+      },
+    };
+
+    const client = new DokployClient({
+      baseUrl: "https://dokploy.example.com",
+      apiKey: "k",
+      requestTimeoutMs: 1000,
+      retries: 0,
+      allowInsecureHttp: false,
+      fetchImpl,
+    });
+
+    const ctx: OperationContext = {
+      inputs: actionInputs({
+        composeId: "cmp_1",
+        waitTimeout: 3,
+        verifySwarmRollout: true,
+        rolloutStableSeconds: 0,
+        swarmServices: "web:1",
+      }),
+      client,
+      clock,
+      target: { composeId: "cmp_1" },
+      log: { info() {}, warning() {}, debug() {}, json() {} } as unknown as OperationContext["log"],
+    };
+
+    await expect(deployCompose(ctx)).rejects.toMatchObject({ status: "timeout" });
+    expect(current).toBeLessThanOrEqual(4000);
   });
 });
 

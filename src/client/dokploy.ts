@@ -177,6 +177,10 @@ export class DokployClient {
     return asRecord(await this.get("docker.getConfig", { containerId, serverId }), "container config");
   }
 
+  async getInspect(containerId: string, serverId?: string): Promise<unknown> {
+    return this.get("docker.getConfig", { containerId, serverId });
+  }
+
   async listDomainsForCompose(composeId: string): Promise<DomainRecord[]> {
     return asRecords(await this.get("domain.byComposeId", { composeId })) as DomainRecord[];
   }

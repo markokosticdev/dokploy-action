@@ -49,7 +49,30 @@ async function generateDomain(ctx: OperationContext): Promise<OperationResult> {
     appName,
     serverId: ctx.inputs.serverId ?? ctx.target.serverId,
   });
-  return success({ resourceType: "domain", appName, result });
+  const host = generatedHost(result);
+  return success({
+    resourceType: "domain",
+    appName,
+    host,
+    url: host ? `https://${host}` : undefined,
+    result,
+  });
+}
+
+function generatedHost(result: unknown): string | undefined {
+  if (typeof result === "string" && result.trim() !== "") {
+    return result.replace(/^https?:\/\//, "");
+  }
+  if (typeof result === "object" && result !== null) {
+    const record = result as Record<string, unknown>;
+    for (const key of ["host", "domain", "url"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "") {
+        return value.replace(/^https?:\/\//, "");
+      }
+    }
+  }
+  return undefined;
 }
 
 async function createDomain(ctx: OperationContext): Promise<OperationResult> {

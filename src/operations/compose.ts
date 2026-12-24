@@ -148,7 +148,8 @@ async function createCompose(ctx: OperationContext): Promise<OperationResult> {
         createEnvFile: ctx.inputs.createEnvFile ?? true,
       });
     }
-    return createdResult("compose", composeId, created, appName);
+    const result = createdResult("compose", composeId, created, appName);
+    return { ...result, created: true, result: { created: true, compose: created } };
   });
 }
 
@@ -179,11 +180,16 @@ async function ensureCompose(ctx: OperationContext): Promise<OperationResult> {
       resourceType: "compose",
       resourceId: existing.composeId,
       appName: existing.appName,
-      result: existing,
+      created: false,
+      result: { created: false, compose: existing },
       message: "Compose already exists",
     });
   }
-  return createCompose(ctx);
+  const created = await createCompose(ctx);
+  if (created.status === "dry-run") {
+    return created;
+  }
+  return { ...created, created: true };
 }
 
 function needsComposeUpdate(ctx: OperationContext): boolean {
@@ -264,7 +270,11 @@ export async function deployCompose(ctx: OperationContext): Promise<OperationRes
   return mutate(ctx, { procedure, body }, async () => {
     const previous = deploymentIds(await ctx.client.listComposeDeployments(compose.composeId));
     const swarmBefore = ctx.inputs.verifySwarmRollout
-      ? await snapshotSwarm(ctx.client, compose.appName, compose.serverId ?? ctx.inputs.serverId)
+      ? await snapshotSwarm(ctx.client, compose.appName, compose.serverId ?? ctx.inputs.serverId, {
+          swarmServices: ctx.inputs.swarmServices,
+          verification: ctx.inputs.rolloutVerification,
+          log: ctx.log,
+        })
       : undefined;
     await ctx.client.trigger(procedure, body);
     if (!ctx.inputs.wait) {
@@ -275,6 +285,7 @@ export async function deployCompose(ctx: OperationContext): Promise<OperationRes
         result: { triggered: true },
       });
     }
+    const deadline = ctx.clock.now() + timeoutMs(ctx.inputs);
     try {
       const deployment = await waitForNewDeployment({
         client: ctx.client,
@@ -283,6 +294,7 @@ export async function deployCompose(ctx: OperationContext): Promise<OperationRes
         timeoutMs: timeoutMs(ctx.inputs),
         pollIntervalMs: pollMs(ctx.inputs),
         clock: ctx.clock,
+        deadline,
         fallbackStatus: async () => (await ctx.client.getCompose(compose.composeId)).composeStatus,
         fallbackSuccess: ["done", "idle"],
         fallbackFailure: ["error"],
@@ -292,13 +304,17 @@ export async function deployCompose(ctx: OperationContext): Promise<OperationRes
           client: ctx.client,
           appName: compose.appName,
           serverId: compose.serverId ?? ctx.inputs.serverId,
-          previous: swarmBefore ?? { containers: [], taskIds: [] },
+          previous: swarmBefore ?? { containers: [], taskIds: [], services: [] },
           expectedImage: ctx.inputs.expectedImage,
+          expectedImageServices: ctx.inputs.expectedImageServices,
           swarmServices: ctx.inputs.swarmServices,
+          verification: ctx.inputs.rolloutVerification,
+          requireProgress: true,
           stableSeconds: ctx.inputs.rolloutStableSeconds,
           timeoutMs: timeoutMs(ctx.inputs),
           pollIntervalMs: pollMs(ctx.inputs),
           clock: ctx.clock,
+          deadline,
         });
       }
       if (ctx.inputs.healthUrl) {

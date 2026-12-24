@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.3
+
+- Default Swarm verification to service inspect (`UpdateStatus`, `Version.Index`, replicas, and spec image).
+- Keep polling stale pre-deploy failure states, missing services, start-first image mismatches, and transient Dokploy/SSH errors.
+- Scope `expected-image` with `expected-image-services` and require digest matches when a digest is supplied.
+- Share one `wait-timeout` deadline across compose deploy wait and Swarm wait.
+- Emit `created` from `compose-ensure` and `host`/`url` from `domain-generate`.
+
 ## 1.0.2
 
 - Parse ephemeral description metadata from both newline and semicolon `key=value` forms.

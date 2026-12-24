@@ -126,18 +126,25 @@ inputs:
     required: false
     default: false
   verify-swarm-rollout:
-    description: After compose deploy, wait until Swarm tasks are stable
+    description: After compose deploy, wait until the Swarm rollout is stable
     required: false
     default: false
+  rollout-verification:
+    description: Swarm verification mode. service inspects each Swarm service; tasks uses task lists. Defaults to service when verify-swarm-rollout is true
+    required: false
+    default: service
   rollout-stable-seconds:
-    description: Seconds Swarm tasks must remain stable
+    description: Seconds the Swarm rollout must remain stable
     required: false
     default: 30
   expected-image:
-    description: Expected container image after Swarm rollout. Compared exactly or by digest
+    description: Expected image after Swarm rollout. Compared to Spec.TaskTemplate.ContainerSpec.Image or container Config.Image. A digest in expected-image requires a digest match
+    required: false
+  expected-image-services:
+    description: Comma-separated subset of swarm-services that must match expected-image. Defaults to all verified services
     required: false
   swarm-services:
-    description: Comma-separated Swarm services to verify, optionally as name:replicas
+    description: Comma-separated Swarm services to verify, optionally as name:replicas. When :N is omitted, Spec.Mode.Replicated.Replicas is used
     required: false
   health-url:
     description: Optional HTTP URL polled after deploy
@@ -470,7 +477,11 @@ outputs:
   deployment-status:
     description: Final deployment status when known
   url:
-    description: First HTTPS URL derived from attached domains
+    description: HTTPS URL derived from attached domains or a generated host
+  host:
+    description: Generated or resolved hostname when available
+  created:
+    description: compose-ensure result, true when a new Compose service was created
   result:
     description: Redacted JSON result payload
 runs:

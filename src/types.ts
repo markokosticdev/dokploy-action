@@ -64,6 +64,8 @@ export interface OperationResult {
   deploymentId?: string;
   deploymentStatus?: string;
   url?: string;
+  host?: string;
+  created?: boolean;
   result: unknown;
   message?: string;
 }

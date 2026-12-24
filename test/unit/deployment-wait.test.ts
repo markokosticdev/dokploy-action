@@ -1,17 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { DokployClient } from "../../src/client/dokploy.js";
+import { HttpError } from "../../src/errors.js";
 import { waitForNewDeployment } from "../../src/wait/deployment.js";
 
 describe("deployment wait", () => {
   it("does not treat a pre-trigger deployment as the new one", async () => {
-    const client = new DokployClient({
-      baseUrl: "https://dokploy.example.com",
-      apiKey: "k",
-      requestTimeoutMs: 1000,
-      retries: 0,
-      allowInsecureHttp: false,
-      fetchImpl: vi.fn<typeof fetch>(),
-    });
+    const client = dummyClient();
     let polls = 0;
     await expect(
       waitForNewDeployment({
@@ -33,14 +27,7 @@ describe("deployment wait", () => {
   });
 
   it("treats composeStatus idle as success after progress", async () => {
-    const client = new DokployClient({
-      baseUrl: "https://dokploy.example.com",
-      apiKey: "k",
-      requestTimeoutMs: 1000,
-      retries: 0,
-      allowInsecureHttp: false,
-      fetchImpl: vi.fn<typeof fetch>(),
-    });
+    const client = dummyClient();
     let status = "running";
     const result = await waitForNewDeployment({
       client,
@@ -62,14 +49,7 @@ describe("deployment wait", () => {
   });
 
   it("treats composeStatus error as failure after progress", async () => {
-    const client = new DokployClient({
-      baseUrl: "https://dokploy.example.com",
-      apiKey: "k",
-      requestTimeoutMs: 1000,
-      retries: 0,
-      allowInsecureHttp: false,
-      fetchImpl: vi.fn<typeof fetch>(),
-    });
+    const client = dummyClient();
     let status = "running";
     await expect(
       waitForNewDeployment({
@@ -89,7 +69,74 @@ describe("deployment wait", () => {
       }),
     ).rejects.toMatchObject({ status: "failed" });
   });
+
+  it("retries transient poll errors until a new deployment appears", async () => {
+    const client = dummyClient();
+    let polls = 0;
+    const result = await waitForNewDeployment({
+      client,
+      previousIds: new Set(["dep_old"]),
+      list: () => {
+        polls += 1;
+        if (polls === 1) {
+          return Promise.reject(new HttpError("deployment.allByCompose", 404, "Services not found"));
+        }
+        if (polls === 2) {
+          return Promise.reject(new HttpError("deployment.allByCompose", 500, "Remote command failed"));
+        }
+        if (polls === 3) {
+          return Promise.reject(new HttpError("deployment.allByCompose", 400, "SSH connection failed"));
+        }
+        if (polls === 4) {
+          return Promise.reject(new Error("deployment.allByCompose network error: fetch failed"));
+        }
+        return Promise.resolve([
+          { deploymentId: "dep_old", status: "done" },
+          { deploymentId: "dep_new", status: "done", createdAt: "2026-01-02T00:00:00.000Z" },
+        ]);
+      },
+      timeoutMs: 20,
+      pollIntervalMs: 1,
+      clock: advancingClock(),
+    });
+    expect(result.deploymentId).toBe("dep_new");
+  });
+
+  it("fails fast on 401 and 403 poll errors", async () => {
+    const client = dummyClient();
+    await expect(
+      waitForNewDeployment({
+        client,
+        previousIds: new Set(["dep_old"]),
+        list: () => Promise.reject(new HttpError("deployment.allByCompose", 401, "unauthorized")),
+        timeoutMs: 20,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ httpStatus: 401 });
+    await expect(
+      waitForNewDeployment({
+        client,
+        previousIds: new Set(["dep_old"]),
+        list: () => Promise.reject(new HttpError("deployment.allByCompose", 403, "forbidden")),
+        timeoutMs: 20,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toMatchObject({ httpStatus: 403 });
+  });
 });
+
+function dummyClient(): DokployClient {
+  return new DokployClient({
+    baseUrl: "https://dokploy.example.com",
+    apiKey: "k",
+    requestTimeoutMs: 1000,
+    retries: 0,
+    allowInsecureHttp: false,
+    fetchImpl: vi.fn<typeof fetch>(),
+  });
+}
 
 function advancingClock() {
   let current = 0;

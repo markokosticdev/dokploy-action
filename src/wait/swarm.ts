@@ -1,12 +1,25 @@
 import type { DokployClient } from "../client/dokploy.js";
 import { ActionError } from "../errors.js";
 import type { Clock, ContainerRecord } from "../types.js";
-import { isRecord, stringField } from "../util/json.js";
+import { isRecord, numberField, stringField, unwrapPayload } from "../util/json.js";
 import { parseList } from "../util/list.js";
+import { isFailFastPollError, isTransientPollError, resolveDeadline } from "./poll.js";
+
+export type RolloutVerification = "service" | "tasks";
+
+export interface SwarmServiceSnapshot {
+  name: string;
+  versionIndex?: number;
+  updateState?: string;
+  image?: string;
+  replicas?: number;
+}
 
 export interface SwarmSnapshot {
   containers: ContainerRecord[];
   taskIds: string[];
+  services: SwarmServiceSnapshot[];
+  snapshotFailed?: boolean;
 }
 
 export interface DesiredService {
@@ -14,18 +27,56 @@ export interface DesiredService {
   replicas?: number;
 }
 
+export interface SwarmWaitLogger {
+  warning(message: string): void;
+}
+
+interface ServiceInspect {
+  name: string;
+  versionIndex?: number;
+  updateState?: string;
+  image?: string;
+  replicas?: number;
+}
+
+interface ServiceProgress {
+  sawUpdating: boolean;
+  sawStateChange: boolean;
+  sawVersionChange: boolean;
+  sawImageChange: boolean;
+}
+
 const SWARM_TASK_NAME = /^(.+)\.(\d+)\.([A-Za-z0-9_-]+)$/;
+const IN_PROGRESS_STATES = new Set(["updating", "rollback_started"]);
+const FAILURE_STATES = new Set(["paused", "rollback_completed", "rollback_paused"]);
 
 export async function snapshotSwarm(
   client: DokployClient,
   appName: string,
   serverId?: string,
+  options?: {
+    swarmServices?: string;
+    verification?: RolloutVerification;
+    log?: SwarmWaitLogger;
+  },
 ): Promise<SwarmSnapshot> {
-  const containers = await listRolloutContainers(client, appName, serverId);
-  return {
-    containers,
-    taskIds: containers.map(taskKey).filter((value) => value.length > 0),
-  };
+  try {
+    const containers = await listRolloutContainers(client, appName, serverId);
+    const desired = parseSwarmServices(options?.swarmServices);
+    const services =
+      (options?.verification ?? "service") === "service"
+        ? await snapshotServices(client, appName, serverId, desired, containers)
+        : [];
+    return {
+      containers,
+      taskIds: containers.map(taskKey).filter((value) => value.length > 0),
+      services,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    options?.log?.warning(`Swarm pre-deploy snapshot failed: ${message}`);
+    return { containers: [], taskIds: [], services: [], snapshotFailed: true };
+  }
 }
 
 export async function waitForSwarmRollout(options: {
@@ -34,50 +85,27 @@ export async function waitForSwarmRollout(options: {
   serverId?: string;
   previous: SwarmSnapshot;
   expectedImage?: string;
+  expectedImageServices?: string;
   swarmServices?: string;
+  verification?: RolloutVerification;
+  requireProgress?: boolean;
   stableSeconds: number;
   timeoutMs: number;
   pollIntervalMs: number;
   clock: Clock;
+  deadline?: number;
 }): Promise<ContainerRecord[]> {
-  const deadline = options.clock.now() + options.timeoutMs;
-  const desired = parseSwarmServices(options.swarmServices);
-  let stableSince: number | undefined;
-  let last: ContainerRecord[] = [];
-
-  while (options.clock.now() <= deadline) {
-    last = await listRolloutContainers(options.client, options.appName, options.serverId);
-    const scoped = filterServices(last, desired, options.appName);
-    const evaluation = evaluateRollout(scoped, options.previous, desired, options.appName);
-    if (evaluation.rolledBack) {
-      throw new ActionError(evaluation.reason ?? "Swarm rollout rolled back", "rolled-back", scoped);
+  const verification = options.verification ?? "service";
+  switch (verification) {
+    case "service":
+      return waitForServiceRollout(options);
+    case "tasks":
+      return waitForTaskRollout(options);
+    default: {
+      const exhaustive: never = verification;
+      throw new ActionError(`Unsupported rollout verification: ${String(exhaustive)}`);
     }
-    if (evaluation.stable) {
-      if (options.expectedImage) {
-        const inspected = await assertExpectedImage(
-          options.client,
-          options.expectedImage,
-          options.appName,
-          options.serverId,
-          desired,
-        );
-        if (!inspected) {
-          stableSince = undefined;
-          await options.clock.sleep(options.pollIntervalMs);
-          continue;
-        }
-      }
-      stableSince ??= options.clock.now();
-      if (options.clock.now() - stableSince >= options.stableSeconds * 1000) {
-        return scoped;
-      }
-    } else {
-      stableSince = undefined;
-    }
-    await options.clock.sleep(options.pollIntervalMs);
   }
-
-  throw new ActionError("Timed out waiting for Swarm rollout", "timeout", last);
 }
 
 export async function listRolloutContainers(
@@ -100,6 +128,25 @@ export function parseSwarmServices(value: string | undefined): DesiredService[] 
       replicas: replicas && Number.isInteger(Number(replicas)) ? Number(replicas) : undefined,
     };
   });
+}
+
+export function parseExpectedImageServices(
+  value: string | undefined,
+  swarmServices: DesiredService[],
+): string[] | undefined {
+  const selected = parseList(value);
+  if (selected.length === 0) {
+    return undefined;
+  }
+  if (swarmServices.length > 0) {
+    const allowed = new Set(swarmServices.map((item) => item.name));
+    for (const name of selected) {
+      if (!allowed.has(name)) {
+        throw new ActionError(`expected-image-services entry ${name} is not in swarm-services`);
+      }
+    }
+  }
+  return selected;
 }
 
 export function parseSwarmServiceName(value: string | undefined, appName?: string): string {
@@ -172,13 +219,356 @@ export function evaluateRollout(
   return { stable: true, rolledBack: false };
 }
 
+export function imageMatches(actual: string | undefined, expected: string): boolean {
+  if (!actual || isImageId(actual)) {
+    return false;
+  }
+  const expectedDigest = digestOf(expected);
+  if (expectedDigest) {
+    return digestOf(actual) === expectedDigest;
+  }
+  if (actual === expected) {
+    return true;
+  }
+  return stripDigest(actual) === expected;
+}
+
+export function extractContainerImage(config: Record<string, unknown>): string | undefined {
+  if (isRecord(config.Config)) {
+    const nested = stringField(config.Config, "Image", "image");
+    if (nested && !isImageId(nested)) {
+      return nested;
+    }
+  }
+  if (isRecord(config.config)) {
+    const nested = stringField(config.config, "Image", "image");
+    if (nested && !isImageId(nested)) {
+      return nested;
+    }
+  }
+  const direct = stringField(config, "image");
+  if (direct && !isImageId(direct)) {
+    return direct;
+  }
+  return undefined;
+}
+
+export function extractServiceImage(inspect: Record<string, unknown>): string | undefined {
+  const spec = isRecord(inspect.Spec) ? inspect.Spec : isRecord(inspect.spec) ? inspect.spec : undefined;
+  if (!spec) {
+    return undefined;
+  }
+  const taskTemplate = isRecord(spec.TaskTemplate)
+    ? spec.TaskTemplate
+    : isRecord(spec.taskTemplate)
+      ? spec.taskTemplate
+      : undefined;
+  if (!taskTemplate) {
+    return undefined;
+  }
+  const containerSpec = isRecord(taskTemplate.ContainerSpec)
+    ? taskTemplate.ContainerSpec
+    : isRecord(taskTemplate.containerSpec)
+      ? taskTemplate.containerSpec
+      : undefined;
+  if (!containerSpec) {
+    return undefined;
+  }
+  const image = stringField(containerSpec, "Image", "image");
+  return image && !isImageId(image) ? image : undefined;
+}
+
+async function waitForServiceRollout(options: {
+  client: DokployClient;
+  appName: string;
+  serverId?: string;
+  previous: SwarmSnapshot;
+  expectedImage?: string;
+  expectedImageServices?: string;
+  swarmServices?: string;
+  requireProgress?: boolean;
+  stableSeconds: number;
+  timeoutMs: number;
+  pollIntervalMs: number;
+  clock: Clock;
+  deadline?: number;
+}): Promise<ContainerRecord[]> {
+  const deadline = resolveDeadline(options.clock, options.timeoutMs, options.deadline);
+  const desired = parseSwarmServices(options.swarmServices);
+  const imageServices = parseExpectedImageServices(options.expectedImageServices, desired);
+  const previousByName = new Map(options.previous.services.map((item) => [item.name, item]));
+  const progress = new Map<string, ServiceProgress>();
+  let stableSince: number | undefined;
+  let last: ContainerRecord[] = [];
+  let lastMismatch: string | undefined;
+
+  while (options.clock.now() <= deadline) {
+    try {
+      last = await listRolloutContainers(options.client, options.appName, options.serverId);
+      const services = resolveDesiredServices(desired, last, options.appName);
+      if (services.length === 0) {
+        stableSince = undefined;
+        await options.clock.sleep(options.pollIntervalMs);
+        continue;
+      }
+
+      let allStable = true;
+      lastMismatch = undefined;
+      for (const service of services) {
+        const inspect = await inspectService(options.client, options.appName, service.name, options.serverId);
+        if (!inspect) {
+          allStable = false;
+          continue;
+        }
+        const state = (inspect.updateState ?? "").toLowerCase();
+        const tracker = progress.get(service.name) ?? {
+          sawUpdating: false,
+          sawStateChange: false,
+          sawVersionChange: false,
+          sawImageChange: false,
+        };
+        const snapshot = previousByName.get(service.name);
+        if (IN_PROGRESS_STATES.has(state)) {
+          tracker.sawUpdating = true;
+        }
+        if (snapshot?.updateState !== undefined && inspect.updateState !== snapshot.updateState) {
+          tracker.sawStateChange = true;
+        }
+        if (
+          snapshot?.versionIndex !== undefined &&
+          inspect.versionIndex !== undefined &&
+          inspect.versionIndex !== snapshot.versionIndex
+        ) {
+          tracker.sawVersionChange = true;
+        }
+        if (snapshot?.image && inspect.image && inspect.image !== snapshot.image) {
+          tracker.sawImageChange = true;
+        }
+        progress.set(service.name, tracker);
+
+        const updateStarted =
+          tracker.sawUpdating || tracker.sawStateChange || tracker.sawVersionChange || tracker.sawImageChange;
+        const staleUnchanged =
+          snapshot !== undefined &&
+          snapshot.versionIndex === inspect.versionIndex &&
+          (snapshot.updateState ?? "") === (inspect.updateState ?? "");
+
+        if (FAILURE_STATES.has(state)) {
+          if (!updateStarted || staleUnchanged) {
+            allStable = false;
+            continue;
+          }
+          throw new ActionError(
+            `Swarm service ${service.name} update ${state}`,
+            "rolled-back",
+            inspect,
+          );
+        }
+
+        if (IN_PROGRESS_STATES.has(state) || (state !== "" && state !== "completed")) {
+          allStable = false;
+          continue;
+        }
+
+        const replicas = service.replicas ?? inspect.replicas;
+        const running = last.filter(
+          (item) => swarmServiceName(item, options.appName) === service.name && isRunning(item),
+        );
+        if (replicas !== undefined && replicas > 0 && running.length !== replicas) {
+          allStable = false;
+          continue;
+        }
+        if (running.length === 0) {
+          allStable = false;
+          continue;
+        }
+
+        const checkImage =
+          Boolean(options.expectedImage) &&
+          (imageServices === undefined || imageServices.includes(service.name));
+        if (checkImage && options.expectedImage) {
+          if (!inspect.image || !imageMatches(inspect.image, options.expectedImage)) {
+            allStable = false;
+            lastMismatch = `Service ${service.name} image ${inspect.image ?? "unknown"} does not match ${options.expectedImage}`;
+            continue;
+          }
+        }
+
+        const requireProgress = (options.requireProgress ?? true) && !options.previous.snapshotFailed;
+        if (requireProgress && !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage)) {
+          allStable = false;
+          continue;
+        }
+      }
+
+      if (allStable) {
+        stableSince ??= options.clock.now();
+        if (options.clock.now() - stableSince >= options.stableSeconds * 1000) {
+          return filterServices(last, services, options.appName);
+        }
+      } else {
+        stableSince = undefined;
+      }
+    } catch (error) {
+      if (error instanceof ActionError && error.status === "rolled-back") {
+        throw error;
+      }
+      if (isFailFastPollError(error) || !isTransientPollError(error)) {
+        throw error;
+      }
+      stableSince = undefined;
+    }
+    await options.clock.sleep(options.pollIntervalMs);
+  }
+
+  if (lastMismatch) {
+    throw new ActionError(lastMismatch, "timeout", last);
+  }
+  throw new ActionError("Timed out waiting for Swarm rollout", "timeout", last);
+}
+
+async function waitForTaskRollout(options: {
+  client: DokployClient;
+  appName: string;
+  serverId?: string;
+  previous: SwarmSnapshot;
+  expectedImage?: string;
+  expectedImageServices?: string;
+  swarmServices?: string;
+  stableSeconds: number;
+  timeoutMs: number;
+  pollIntervalMs: number;
+  clock: Clock;
+  deadline?: number;
+}): Promise<ContainerRecord[]> {
+  const deadline = resolveDeadline(options.clock, options.timeoutMs, options.deadline);
+  const desired = parseSwarmServices(options.swarmServices);
+  const imageServices = parseExpectedImageServices(options.expectedImageServices, desired);
+  const imageDesired =
+    imageServices === undefined
+      ? desired
+      : imageServices.map((name) => desired.find((item) => item.name === name) ?? { name });
+  let stableSince: number | undefined;
+  let last: ContainerRecord[] = [];
+  let lastMismatch: string | undefined;
+
+  while (options.clock.now() <= deadline) {
+    try {
+      last = await listRolloutContainers(options.client, options.appName, options.serverId);
+      const scoped = filterServices(last, desired, options.appName);
+      const evaluation = evaluateRollout(scoped, options.previous, desired, options.appName);
+      if (evaluation.rolledBack) {
+        throw new ActionError(evaluation.reason ?? "Swarm rollout rolled back", "rolled-back", scoped);
+      }
+      if (evaluation.stable) {
+        if (options.expectedImage) {
+          const inspected = await assertExpectedImage(
+            options.client,
+            options.expectedImage,
+            options.appName,
+            options.serverId,
+            imageDesired.length > 0 ? imageDesired : desired,
+          );
+          if (!inspected.ready) {
+            stableSince = undefined;
+            lastMismatch = inspected.reason;
+            await options.clock.sleep(options.pollIntervalMs);
+            continue;
+          }
+        }
+        lastMismatch = undefined;
+        stableSince ??= options.clock.now();
+        if (options.clock.now() - stableSince >= options.stableSeconds * 1000) {
+          return scoped;
+        }
+      } else {
+        stableSince = undefined;
+      }
+    } catch (error) {
+      if (error instanceof ActionError && error.status === "rolled-back") {
+        throw error;
+      }
+      if (isFailFastPollError(error) || !isTransientPollError(error)) {
+        throw error;
+      }
+      stableSince = undefined;
+    }
+    await options.clock.sleep(options.pollIntervalMs);
+  }
+
+  if (lastMismatch) {
+    throw new ActionError(lastMismatch, "timeout", last);
+  }
+  throw new ActionError("Timed out waiting for Swarm rollout", "timeout", last);
+}
+
+async function snapshotServices(
+  client: DokployClient,
+  appName: string,
+  serverId: string | undefined,
+  desired: DesiredService[],
+  containers: ContainerRecord[],
+): Promise<SwarmServiceSnapshot[]> {
+  const services = resolveDesiredServices(desired, containers, appName);
+  const snapshots: SwarmServiceSnapshot[] = [];
+  for (const service of services) {
+    const inspect = await inspectService(client, appName, service.name, serverId);
+    if (!inspect) {
+      continue;
+    }
+    snapshots.push({
+      name: service.name,
+      versionIndex: inspect.versionIndex,
+      updateState: inspect.updateState,
+      image: inspect.image,
+      replicas: inspect.replicas,
+    });
+  }
+  return snapshots;
+}
+
+async function inspectService(
+  client: DokployClient,
+  appName: string,
+  serviceName: string,
+  serverId?: string,
+): Promise<ServiceInspect | undefined> {
+  const target = swarmServiceTarget(appName, serviceName);
+  try {
+    const payload = unwrapPayload(await client.getInspect(target, serverId));
+    const record = Array.isArray(payload) ? payload.find(isRecord) : isRecord(payload) ? payload : undefined;
+    if (!record) {
+      return undefined;
+    }
+    const image = extractServiceImage(record) ?? extractContainerImage(record);
+    if (!image && !isRecord(record.Spec) && !isRecord(record.spec) && !record.UpdateStatus && !record.Version) {
+      return undefined;
+    }
+    return {
+      name: serviceName,
+      versionIndex: extractVersionIndex(record),
+      updateState: extractUpdateState(record),
+      image,
+      replicas: extractReplicas(record),
+    };
+  } catch (error) {
+    if (isFailFastPollError(error)) {
+      throw error;
+    }
+    if (isTransientPollError(error) || isMissingInspect(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
 async function assertExpectedImage(
   client: DokployClient,
   expectedImage: string,
   appName: string,
   serverId: string | undefined,
   desired: DesiredService[],
-): Promise<boolean> {
+): Promise<{ ready: boolean; reason?: string }> {
   const dockerContainers = filterServices(
     await client.listMatchingContainers(appName, "stack", serverId),
     desired,
@@ -186,46 +576,117 @@ async function assertExpectedImage(
   ).filter(isDockerRunning);
 
   if (dockerContainers.length === 0) {
-    return false;
+    return { ready: false };
   }
 
   for (const container of dockerContainers) {
     const containerId = dockerContainerId(container);
     if (!containerId) {
-      throw new ActionError(
-        "Unable to inspect Swarm images: running container is missing a Docker container id",
-        "rolled-back",
-        container,
-      );
+      return { ready: false, reason: "Unable to inspect Swarm images: running container is missing a Docker container id" };
     }
     let config: Record<string, unknown>;
     try {
       config = await client.getContainerConfig(containerId, serverId);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new ActionError(
-        `Unable to inspect container ${containerId}: ${message}`,
-        "rolled-back",
-        container,
-      );
+      if (isFailFastPollError(error)) {
+        throw error;
+      }
+      if (isTransientPollError(error) || isMissingInspect(error)) {
+        return { ready: false };
+      }
+      throw error;
     }
-    const image = extractImage(config);
-    const digest = extractDigest(config);
-    if (!image && !digest) {
-      throw new ActionError(
-        `Container ${containerId} inspect did not return an image`,
-        "rolled-back",
-        config,
-      );
+    const image = extractContainerImage(config);
+    if (!image) {
+      return { ready: false, reason: `Container ${containerId} inspect did not return Config.Image` };
     }
-    if (!imageMatches(image, expectedImage, digest)) {
-      throw new ActionError(
-        `Container ${containerId} image ${image ?? digest ?? "unknown"} does not match ${expectedImage}`,
-        "rolled-back",
-      );
+    if (!imageMatches(image, expectedImage)) {
+      return {
+        ready: false,
+        reason: `Container ${containerId} image ${image} does not match ${expectedImage}`,
+      };
     }
   }
-  return true;
+  return { ready: true };
+}
+
+function hasObservedProgress(
+  tracker: ServiceProgress,
+  inspect: ServiceInspect,
+  expectedImage: string | undefined,
+  checkImage: boolean,
+): boolean {
+  if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange) {
+    return true;
+  }
+  if (
+    checkImage &&
+    expectedImage &&
+    digestOf(expectedImage) &&
+    inspect.image &&
+    imageMatches(inspect.image, expectedImage)
+  ) {
+    return (inspect.updateState ?? "completed").toLowerCase() === "completed" || !inspect.updateState;
+  }
+  return false;
+}
+
+function resolveDesiredServices(
+  desired: DesiredService[],
+  containers: ContainerRecord[],
+  appName: string,
+): DesiredService[] {
+  if (desired.length > 0) {
+    return desired;
+  }
+  return inferServices(containers, appName).filter((item) => item.name.length > 0);
+}
+
+function swarmServiceTarget(appName: string, serviceName: string): string {
+  if (serviceName.startsWith(`${appName}_`)) {
+    return serviceName;
+  }
+  return `${appName}_${serviceName}`;
+}
+
+function extractVersionIndex(record: Record<string, unknown>): number | undefined {
+  if (isRecord(record.Version)) {
+    return numberField(record.Version, "Index", "index");
+  }
+  if (isRecord(record.version)) {
+    return numberField(record.version, "Index", "index");
+  }
+  return undefined;
+}
+
+function extractUpdateState(record: Record<string, unknown>): string | undefined {
+  if (isRecord(record.UpdateStatus)) {
+    return stringField(record.UpdateStatus, "State", "state");
+  }
+  if (isRecord(record.updateStatus)) {
+    return stringField(record.updateStatus, "State", "state");
+  }
+  return undefined;
+}
+
+function extractReplicas(record: Record<string, unknown>): number | undefined {
+  const spec = isRecord(record.Spec) ? record.Spec : isRecord(record.spec) ? record.spec : undefined;
+  if (!spec) {
+    return undefined;
+  }
+  const mode = isRecord(spec.Mode) ? spec.Mode : isRecord(spec.mode) ? spec.mode : undefined;
+  if (!mode) {
+    return undefined;
+  }
+  const replicated = isRecord(mode.Replicated)
+    ? mode.Replicated
+    : isRecord(mode.replicated)
+      ? mode.replicated
+      : undefined;
+  if (!replicated) {
+    return undefined;
+  }
+  return numberField(replicated, "Replicas", "replicas");
 }
 
 function dockerContainerId(container: ContainerRecord): string | undefined {
@@ -239,52 +700,28 @@ function dockerContainerId(container: ContainerRecord): string | undefined {
   return container.containerId || undefined;
 }
 
-function extractImage(config: Record<string, unknown>): string | undefined {
-  const direct = stringField(config, "image", "Image");
-  if (direct) {
-    return direct;
-  }
-  if (isRecord(config.Config)) {
-    return stringField(config.Config, "Image", "image");
-  }
-  if (isRecord(config.config)) {
-    return stringField(config.config, "Image", "image");
-  }
-  return undefined;
-}
-
-function extractDigest(config: Record<string, unknown>): string | undefined {
-  const direct = stringField(config, "digest", "Digest", "imageDigest", "ImageID");
-  if (direct?.includes("sha256:")) {
-    return direct.slice(direct.indexOf("sha256:"));
-  }
-  if (isRecord(config.Config)) {
-    const nested = stringField(config.Config, "Image", "ImageID");
-    if (nested?.includes("sha256:")) {
-      return nested.slice(nested.indexOf("sha256:"));
-    }
-  }
-  return undefined;
-}
-
-export function imageMatches(actual: string | undefined, expected: string, digest?: string): boolean {
-  if (!actual && !digest) {
-    return false;
-  }
-  if (actual === expected) {
-    return true;
-  }
-  const expectedDigest = digestOf(expected);
-  const actualDigest = digestOf(actual) ?? digestOf(digest);
-  return Boolean(expectedDigest && actualDigest && expectedDigest === actualDigest);
-}
-
 function digestOf(value: string | undefined): string | undefined {
   if (!value) {
     return undefined;
   }
   const index = value.indexOf("sha256:");
   return index >= 0 ? value.slice(index) : undefined;
+}
+
+function stripDigest(value: string): string {
+  const index = value.indexOf("@sha256:");
+  return index >= 0 ? value.slice(0, index) : value;
+}
+
+function isImageId(value: string): boolean {
+  return value.startsWith("sha256:") || /^[a-f0-9]{64}$/i.test(value);
+}
+
+function isMissingInspect(error: unknown): boolean {
+  if (error instanceof ActionError) {
+    return error.message.toLowerCase().includes("unexpected") || error.message.toLowerCase().includes("not found");
+  }
+  return false;
 }
 
 function isRunning(container: ContainerRecord): boolean {

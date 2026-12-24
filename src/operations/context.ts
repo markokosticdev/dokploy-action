@@ -22,6 +22,8 @@ export function success(partial: Omit<OperationResult, "status"> & { status?: Op
     deploymentId: partial.deploymentId,
     deploymentStatus: partial.deploymentStatus,
     url: partial.url,
+    host: partial.host,
+    created: partial.created,
     message: partial.message,
   };
 }

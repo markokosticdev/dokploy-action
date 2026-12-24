@@ -51,8 +51,10 @@ export interface ActionInputs {
   failOnError: boolean;
   allowInsecureHttp: boolean;
   verifySwarmRollout: boolean;
+  rolloutVerification: "service" | "tasks";
   rolloutStableSeconds: number;
   expectedImage?: string;
+  expectedImageServices?: string;
   swarmServices?: string;
   healthUrl?: string;
   healthTimeout: number;
@@ -242,6 +244,7 @@ export function readInputs(): ActionInputs {
     failOnError: parseBoolean(optional("fail-on-error"), true),
     allowInsecureHttp: parseBoolean(optional("allow-insecure-http"), false),
     verifySwarmRollout: parseBoolean(optional("verify-swarm-rollout"), false),
+    rolloutVerification: parseRolloutVerification(optional("rollout-verification")),
     rolloutStableSeconds: parsePositiveInt(optional("rollout-stable-seconds"), 30, "rollout-stable-seconds"),
     healthTimeout: parsePositiveInt(optional("health-timeout"), waitTimeout, "health-timeout"),
     healthExpectedStatus: parsePositiveInt(optional("health-expected-status"), 200, "health-expected-status"),
@@ -282,6 +285,7 @@ export function readInputs(): ActionInputs {
   assignOptional(inputs, "expectedAppName", optional("expected-app-name"));
   assignOptional(inputs, "githubToken", optional("github-token"));
   assignOptional(inputs, "expectedImage", optional("expected-image"));
+  assignOptional(inputs, "expectedImageServices", optional("expected-image-services"));
   assignOptional(inputs, "swarmServices", optional("swarm-services"));
   assignOptional(inputs, "healthUrl", optional("health-url"));
   assignOptional(inputs, "title", optional("title"));
@@ -414,6 +418,16 @@ export function readInputs(): ActionInputs {
   }
 
   return inputs;
+}
+
+function parseRolloutVerification(value: string | undefined): "service" | "tasks" {
+  if (value === undefined || value === "") {
+    return "service";
+  }
+  if (value === "service" || value === "tasks") {
+    return value;
+  }
+  throw new Error("rollout-verification must be service or tasks");
 }
 
 function assignOptional(inputs: ActionInputs, key: keyof ActionInputs, value: string | undefined): void {

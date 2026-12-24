@@ -1,0 +1,23 @@
+name: Compose Swarm deploy
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: markokosticdev/dokploy-action@v1
+        with:
+          action: compose-deploy
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          project-name: platform
+          environment-name: production
+          compose-name: web
+          compose-type: stack
+          verify-swarm-rollout: true
+          expected-image: ghcr.io/example/web:${{ github.sha }}
+          health-url: https://web.example.com/healthz
+          protected-app-names: payments

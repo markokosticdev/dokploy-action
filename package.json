@@ -1,0 +1,38 @@
+{
+  "name": "dokploy-action",
+  "version": "1.0.0",
+  "description": "GitHub Action to deploy and manage Dokploy projects, Compose stacks, applications, databases, and domains.",
+  "license": "MIT",
+  "author": "Marko Kostich",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/markokosticdev/dokploy-action.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "build": "node scripts/build.mjs",
+    "test": "vitest run",
+    "check:dist": "node scripts/check-dist.mjs",
+    "ci": "npm run typecheck && npm run lint && npm run build && npm run test && npm run check:dist"
+  },
+  "dependencies": {
+    "@actions/core": "^1.11.1",
+    "@actions/github": "^6.0.1",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/node": "^24.10.1",
+    "esbuild": "^0.27.1",
+    "eslint": "^9.39.1",
+    "globals": "^16.5.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.48.1",
+    "vitest": "^3.2.4"
+  }
+}

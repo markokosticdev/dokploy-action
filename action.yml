@@ -1,0 +1,427 @@
+name: Dokploy Deploy & Manage
+author: Marko Kostich
+description: Deploy and manage Dokploy projects, Compose/Swarm stacks, applications, databases, domains, backups, and preview environments.
+branding:
+  icon: upload-cloud
+  color: blue
+inputs:
+  action:
+    description: Operation to run. Required on the root action; sub-action aliases set this automatically.
+    required: false
+  dokploy-url:
+    description: Base URL of the Dokploy instance, for example https://dokploy.example.com
+    required: true
+  api-key:
+    description: Dokploy API key sent as the x-api-key header
+    required: true
+  project-id:
+    description: Dokploy project ID
+    required: false
+  project-name:
+    description: Dokploy project name used when project-id is omitted
+    required: false
+  environment-id:
+    description: Dokploy environment ID
+    required: false
+  environment-name:
+    description: Environment name used with project-id or project-name
+    required: false
+  compose-id:
+    description: Compose service ID
+    required: false
+  compose-name:
+    description: Compose service name
+    required: false
+  application-id:
+    description: Application ID
+    required: false
+  application-name:
+    description: Application name
+    required: false
+  database-id:
+    description: Database service ID
+    required: false
+  database-name:
+    description: Database service name
+    required: false
+  database-type:
+    description: Database engine: postgres, mysql, mariadb, mongo, redis, or libsql
+    required: false
+  domain-id:
+    description: Domain ID
+    required: false
+  host:
+    description: Domain hostname
+    required: false
+  server-id:
+    description: Remote server ID
+    required: false
+  app-name:
+    description: Dokploy appName / Swarm stack name
+    required: false
+  expected-app-name:
+    description: Fail if the resolved appName does not match this value
+    required: false
+  wait:
+    description: Wait for deployments and optional verification to finish
+    required: false
+    default: true
+  wait-timeout:
+    description: Maximum wait time in seconds
+    required: false
+    default: 1200
+  poll-interval:
+    description: Polling interval in seconds
+    required: false
+    default: 10
+  request-timeout:
+    description: HTTP request timeout in seconds
+    required: false
+    default: 60
+  retries:
+    description: Retry count for retryable HTTP failures
+    required: false
+    default: 3
+  dry-run:
+    description: Plan the operation without mutating Dokploy
+    required: false
+    default: false
+  protected-compose-ids:
+    description: Comma or newline separated compose IDs that must never be mutated
+    required: false
+  protected-app-names:
+    description: Comma or newline separated app names that must never be mutated
+    required: false
+  protected-application-ids:
+    description: Comma or newline separated application IDs that must never be mutated
+    required: false
+  confirm-destroy:
+    description: Required for destructive operations unless dry-run is true
+    required: false
+    default: false
+  summary:
+    description: Write a GitHub job summary
+    required: false
+    default: true
+  comment-on-pr:
+    description: Create or update a pull request comment with the result
+    required: false
+    default: false
+  comment-marker:
+    description: HTML marker used to upsert the pull request comment
+    required: false
+    default: '<!-- dokploy-action -->'
+  github-token:
+    description: GitHub token used for pull request comments
+    required: false
+  output-json:
+    description: Optional file path for the redacted JSON result
+    required: false
+  fail-on-error:
+    description: Fail the step when status is failed, timeout, or rolled-back
+    required: false
+    default: true
+  allow-insecure-http:
+    description: Allow http:// Dokploy URLs
+    required: false
+    default: false
+  verify-swarm-rollout:
+    description: After compose deploy, wait until Swarm tasks are stable
+    required: false
+    default: false
+  rollout-stable-seconds:
+    description: Seconds Swarm tasks must remain stable
+    required: false
+    default: 30
+  expected-image:
+    description: Expected container image after Swarm rollout
+    required: false
+  health-url:
+    description: Optional HTTP URL polled after deploy
+    required: false
+  redeploy:
+    description: Use the redeploy endpoint instead of deploy
+    required: false
+    default: false
+  fresh-volumes:
+    description: Ask Dokploy to recreate volumes on compose deploy
+    required: false
+    default: false
+  delete-volumes:
+    description: Delete volumes when destroying a compose service
+    required: false
+    default: false
+  title:
+    description: Deployment title
+    required: false
+  description:
+    description: Resource or deployment description
+    required: false
+  env:
+    description: Environment variables in KEY=VALUE form
+    required: false
+  env-json:
+    description: Environment variables as a JSON object
+    required: false
+  env-merge-mode:
+    description: replace, merge, or delete
+    required: false
+    default: merge
+  env-delete-keys:
+    description: Keys to delete when env-merge-mode is merge or delete
+    required: false
+  create-env-file:
+    description: Ask Dokploy to write a .env file
+    required: false
+  compose-file:
+    description: Raw docker-compose YAML for sourceType raw
+    required: false
+  compose-type:
+    description: docker-compose or stack
+    required: false
+  source-type:
+    description: Source type for compose or application resources
+    required: false
+  compose-path:
+    description: Compose file path inside the repository
+    required: false
+  command:
+    description: Custom command for compose-run-command or schedules
+    required: false
+  service-name:
+    description: Compose service name for domains, logs, or commands
+    required: false
+  container-id:
+    description: Container ID for compose-logs
+    required: false
+  tail:
+    description: Number of log lines to fetch
+    required: false
+    default: 200
+  search:
+    description: Search string for list or log operations
+    required: false
+  payload:
+    description: JSON payload for api-call or extra create/update fields
+    required: false
+  procedure:
+    description: Dokploy procedure name for api-call, for example project.all
+    required: false
+  http-method:
+    description: GET or POST for api-call
+    required: false
+  query-json:
+    description: JSON object of query parameters for api-call
+    required: false
+  name:
+    description: Generic resource name
+    required: false
+  target-environment-id:
+    description: Destination environment ID for move operations
+    required: false
+  ttl-hours:
+    description: Lifetime in hours for ephemeral compose cleanup
+    required: false
+    default: 72
+  ephemeral-prefix:
+    description: Name/appName prefix that marks ephemeral compose stacks
+    required: false
+    default: preview-
+  expires-at-key:
+    description: Env key containing an ISO expiry timestamp
+    required: false
+    default: EPHEMERAL_EXPIRES_AT
+  db-name:
+    description: Database name inside postgres/mysql/mariadb
+    required: false
+  database-user:
+    description: Database user
+    required: false
+  database-password:
+    description: Database password
+    required: false
+  database-root-password:
+    description: Root password for mysql/mariadb
+    required: false
+  docker-image:
+    description: Docker image for databases or application docker source
+    required: false
+  external-port:
+    description: External database port
+    required: false
+  path:
+    description: Domain path
+    required: false
+  port:
+    description: Domain container port
+    required: false
+  https:
+    description: Enable HTTPS on a domain
+    required: false
+  certificate-type:
+    description: letsencrypt, none, or custom
+    required: false
+  destination-id:
+    description: Backup destination ID
+    required: false
+  backup-id:
+    description: Backup ID
+    required: false
+  volume-backup-id:
+    description: Volume backup ID
+    required: false
+  schedule-id:
+    description: Schedule ID
+    required: false
+  rollback-id:
+    description: Rollback ID
+    required: false
+  preview-deployment-id:
+    description: Preview deployment ID
+    required: false
+  deployment-id:
+    description: Deployment ID
+    required: false
+  mount-id:
+    description: Mount ID
+    required: false
+  port-id:
+    description: Port ID
+    required: false
+  redirect-id:
+    description: Redirect ID
+    required: false
+  security-id:
+    description: Security credential ID
+    required: false
+  registry-id:
+    description: Registry ID
+    required: false
+  build-type:
+    description: Application build type
+    required: false
+  dockerfile:
+    description: Dockerfile path
+    required: false
+  docker-context-path:
+    description: Docker build context path
+    required: false
+  docker-build-stage:
+    description: Docker build stage
+    required: false
+  github-id:
+    description: Dokploy GitHub provider ID
+    required: false
+  repository:
+    description: Git repository name
+    required: false
+  owner:
+    description: Git repository owner
+    required: false
+  branch:
+    description: Git branch
+    required: false
+  build-path:
+    description: Application build path
+    required: false
+  custom-git-url:
+    description: Custom Git URL
+    required: false
+  registry-url:
+    description: Container registry URL
+    required: false
+  docker-username:
+    description: Registry username
+    required: false
+  docker-password:
+    description: Registry password
+    required: false
+  build-args:
+    description: Application build args
+    required: false
+  build-secrets:
+    description: Application build secrets
+    required: false
+  schedule:
+    description: Backup cron schedule
+    required: false
+  prefix:
+    description: Backup file prefix
+    required: false
+  keep-latest-count:
+    description: Backup retention count
+    required: false
+  backup-database:
+    description: Database name stored on a backup record
+    required: false
+  cron-expression:
+    description: Cron expression for schedules and volume backups
+    required: false
+  volume-name:
+    description: Volume name
+    required: false
+  regex:
+    description: Redirect regex
+    required: false
+  replacement:
+    description: Redirect replacement
+    required: false
+  permanent:
+    description: Whether a redirect is permanent
+    required: false
+  username:
+    description: Basic-auth username
+    required: false
+  password:
+    description: Basic-auth password
+    required: false
+  mount-type:
+    description: Mount type: bind, volume, or file
+    required: false
+  mount-path:
+    description: Mount path inside the container
+    required: false
+  published-port:
+    description: Published port
+    required: false
+  target-port:
+    description: Container target port
+    required: false
+  protocol:
+    description: Port protocol
+    required: false
+  publish-mode:
+    description: Port publish mode
+    required: false
+  schedule-type:
+    description: application, compose, server, or dokploy-server
+    required: false
+  shell-type:
+    description: bash or sh
+    required: false
+  enabled:
+    description: Enable or disable a schedule or backup
+    required: false
+  isolated-deployment:
+    description: Enable isolated compose networks
+    required: false
+outputs:
+  status:
+    description: success, failed, rolled-back, timeout, skipped, or dry-run
+  resource-id:
+    description: Primary resource ID touched by the operation
+  resource-type:
+    description: Primary resource type
+  app-name:
+    description: Dokploy appName when known
+  deployment-id:
+    description: Deployment ID when a deploy was triggered
+  deployment-status:
+    description: Final deployment status when known
+  url:
+    description: First HTTPS URL derived from attached domains
+  result:
+    description: Redacted JSON result payload
+runs:
+  using: node24
+  main: dist/index.js

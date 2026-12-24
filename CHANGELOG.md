@@ -1,0 +1,8 @@
+# Changelog
+
+## 1.0.0
+
+- Initial public release of the Dokploy GitHub Action.
+- Root `action` selector plus Compose, application, domain, and preview aliases.
+- Swarm rollout verification, env quoting, protected targets, dry-run, PR comments, and job summaries.
+- Operations covering projects, environments, Compose, applications, databases, domains, deployments, backups, and an `api-call` escape hatch.

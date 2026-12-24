@@ -1,0 +1,20 @@
+name: Database backup
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: markokosticdev/dokploy-action@v1
+        id: backup
+        with:
+          action: backup-run
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          backup-id: ${{ vars.POSTGRES_BACKUP_ID }}
+          database-type: postgres
+      - run: echo "Backup status ${{ steps.backup.outputs.status }}"

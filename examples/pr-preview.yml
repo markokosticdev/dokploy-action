@@ -1,0 +1,74 @@
+name: Pull request preview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  schedule:
+    - cron: "0 * * * *"
+
+jobs:
+  preview:
+    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: markokosticdev/dokploy-action/compose/ensure@v1
+        with:
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          project-name: platform
+          environment-name: preview
+          compose-name: preview-${{ github.event.pull_request.number }}
+          compose-type: stack
+          source-type: raw
+          compose-file: |
+            services:
+              web:
+                image: ghcr.io/example/web:pr
+      - uses: markokosticdev/dokploy-action@v1
+        with:
+          action: compose-set-env
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          project-name: platform
+          environment-name: preview
+          compose-name: preview-${{ github.event.pull_request.number }}
+          env: |
+            EPHEMERAL_EXPIRES_AT=${{ github.event.pull_request.updated_at }}
+      - uses: markokosticdev/dokploy-action/compose/deploy@v1
+        with:
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          project-name: platform
+          environment-name: preview
+          compose-name: preview-${{ github.event.pull_request.number }}
+          verify-swarm-rollout: true
+          comment-on-pr: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  destroy:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: markokosticdev/dokploy-action/compose/destroy@v1
+        with:
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          project-name: platform
+          environment-name: preview
+          compose-name: preview-${{ github.event.pull_request.number }}
+          confirm-destroy: true
+
+  cleanup:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: markokosticdev/dokploy-action/preview/cleanup@v1
+        with:
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          project-name: platform
+          environment-name: preview
+          ephemeral-prefix: preview-
+          ttl-hours: 72
+          confirm-destroy: true
+          protected-app-names: web,payments

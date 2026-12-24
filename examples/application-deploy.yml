@@ -1,0 +1,19 @@
+name: Application deploy
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: markokosticdev/dokploy-action/application/deploy@v1
+        with:
+          dokploy-url: ${{ vars.DOKPLOY_URL }}
+          api-key: ${{ secrets.DOKPLOY_API_KEY }}
+          project-name: platform
+          environment-name: production
+          application-name: api
+          wait: true
+          health-url: https://api.example.com/healthz

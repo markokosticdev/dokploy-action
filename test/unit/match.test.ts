@@ -38,5 +38,16 @@ describe("Dokploy suffix matching", () => {
         inputs,
       ),
     ).toBe(false);
+    expect(
+      composeMatchesInputs(
+        {
+          composeId: "c1",
+          name: "preview-42",
+          appName: "preview-42-ab12cd",
+          description: "expiresAt=2026-12-27T00:00:00Z; branch=feature; kind=preview; uid=pr-42",
+        },
+        inputs,
+      ),
+    ).toBe(true);
   });
 });

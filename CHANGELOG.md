@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2
+
+- Parse ephemeral description metadata from both newline and semicolon `key=value` forms.
+- Match Swarm services from `<stack>_<service>.<slot>.<taskid>` task names without substring matching.
+- Inspect `expected-image` with real Docker container IDs from `docker.getContainersByAppNameMatch`.
+
 ## 1.0.1
 
 - Move floating `vX` and `vX.Y` tags after a GitHub Release.

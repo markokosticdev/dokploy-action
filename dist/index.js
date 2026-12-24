@@ -29176,17 +29176,17 @@ function parseDescriptionMetadata(description) {
   if (!description) {
     return { fields };
   }
-  for (const rawLine of description.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) {
+  for (const rawPart of description.split(/[\r\n;]+/)) {
+    const part = rawPart.trim();
+    if (part === "" || part.startsWith("#")) {
       continue;
     }
-    const separator = line.indexOf("=");
+    const separator = part.indexOf("=");
     if (separator <= 0) {
       continue;
     }
-    const key = line.slice(0, separator).trim();
-    const value = line.slice(separator + 1).trim();
+    const key = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
     if (key) {
       fields[key] = value;
     }
@@ -30824,6 +30824,7 @@ function guardApplication(ctx, application) {
 var import_promises = require("node:fs/promises");
 
 // src/wait/swarm.ts
+var SWARM_TASK_NAME = /^(.+)\.(\d+)\.([A-Za-z0-9_-]+)$/;
 async function snapshotSwarm(client, appName, serverId) {
   const containers = await listRolloutContainers(client, appName, serverId);
   return {
@@ -30838,14 +30839,25 @@ async function waitForSwarmRollout(options) {
   let last = [];
   while (options.clock.now() <= deadline) {
     last = await listRolloutContainers(options.client, options.appName, options.serverId);
-    const scoped = filterServices(last, desired);
-    const evaluation = evaluateRollout(scoped, options.previous, desired);
+    const scoped = filterServices(last, desired, options.appName);
+    const evaluation = evaluateRollout(scoped, options.previous, desired, options.appName);
     if (evaluation.rolledBack) {
       throw new ActionError(evaluation.reason ?? "Swarm rollout rolled back", "rolled-back", scoped);
     }
     if (evaluation.stable) {
       if (options.expectedImage) {
-        await assertExpectedImage(options.client, scoped, options.expectedImage, options.serverId);
+        const inspected = await assertExpectedImage(
+          options.client,
+          options.expectedImage,
+          options.appName,
+          options.serverId,
+          desired
+        );
+        if (!inspected) {
+          stableSince = void 0;
+          await options.clock.sleep(options.pollIntervalMs);
+          continue;
+        }
       }
       stableSince ??= options.clock.now();
       if (options.clock.now() - stableSince >= options.stableSeconds * 1e3) {
@@ -30874,7 +30886,27 @@ function parseSwarmServices(value) {
     };
   });
 }
-function evaluateRollout(current, previous, desired = []) {
+function parseSwarmServiceName(value, appName) {
+  if (!value) {
+    return "";
+  }
+  const taskMatch = SWARM_TASK_NAME.exec(value);
+  const stackService = taskMatch?.[1] ?? value;
+  if (appName) {
+    const prefix = `${appName}_`;
+    if (stackService.startsWith(prefix) && stackService.length > prefix.length) {
+      return stackService.slice(prefix.length);
+    }
+  }
+  if (taskMatch) {
+    const separator = stackService.lastIndexOf("_");
+    if (separator > 0 && separator < stackService.length - 1) {
+      return stackService.slice(separator + 1);
+    }
+  }
+  return stackService;
+}
+function evaluateRollout(current, previous, desired = [], appName) {
   if (current.length === 0) {
     return { stable: false, rolledBack: false };
   }
@@ -30897,9 +30929,9 @@ function evaluateRollout(current, previous, desired = []) {
   if (previousRestored && failedNewTasks) {
     return { stable: false, rolledBack: true, reason: "Previous Swarm tasks were restored after a failed rollout" };
   }
-  const services = desired.length > 0 ? desired : inferServices(current);
+  const services = desired.length > 0 ? desired : inferServices(current, appName);
   for (const service of services) {
-    const tasks = current.filter((item) => serviceNameOf(item) === service.name || services.length === 1);
+    const tasks = current.filter((item) => swarmServiceName(item, appName) === service.name);
     const running = tasks.filter(isRunning);
     const desiredCount = service.replicas ?? inferredDesired(tasks);
     if (desiredCount > 0 && running.length !== desiredCount) {
@@ -30911,25 +30943,62 @@ function evaluateRollout(current, previous, desired = []) {
   }
   return { stable: true, rolledBack: false };
 }
-async function assertExpectedImage(client, containers, expectedImage, serverId) {
-  for (const container of containers.filter(isRunning)) {
-    let image = container.image;
-    let digest;
-    if (container.containerId) {
-      try {
-        const config = await client.getContainerConfig(container.containerId, serverId);
-        image = extractImage(config) ?? image;
-        digest = extractDigest(config);
-      } catch {
-      }
+async function assertExpectedImage(client, expectedImage, appName, serverId, desired) {
+  const dockerContainers = filterServices(
+    await client.listMatchingContainers(appName, "stack", serverId),
+    desired,
+    appName
+  ).filter(isDockerRunning);
+  if (dockerContainers.length === 0) {
+    return false;
+  }
+  for (const container of dockerContainers) {
+    const containerId = dockerContainerId(container);
+    if (!containerId) {
+      throw new ActionError(
+        "Unable to inspect Swarm images: running container is missing a Docker container id",
+        "rolled-back",
+        container
+      );
+    }
+    let config;
+    try {
+      config = await client.getContainerConfig(containerId, serverId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new ActionError(
+        `Unable to inspect container ${containerId}: ${message}`,
+        "rolled-back",
+        container
+      );
+    }
+    const image = extractImage(config);
+    const digest = extractDigest(config);
+    if (!image && !digest) {
+      throw new ActionError(
+        `Container ${containerId} inspect did not return an image`,
+        "rolled-back",
+        config
+      );
     }
     if (!imageMatches(image, expectedImage, digest)) {
       throw new ActionError(
-        `Container ${container.containerId || container.name || "unknown"} image ${image ?? "unknown"} does not match ${expectedImage}`,
+        `Container ${containerId} image ${image ?? digest ?? "unknown"} does not match ${expectedImage}`,
         "rolled-back"
       );
     }
   }
+  return true;
+}
+function dockerContainerId(container) {
+  const explicit = stringField(container, "containerId", "ContainerId", "Id", "ID");
+  if (explicit && explicit !== container.taskId) {
+    return explicit;
+  }
+  if (container.containerId && container.containerId !== container.taskId) {
+    return container.containerId;
+  }
+  return container.containerId || void 0;
 }
 function extractImage(config) {
   const direct = stringField(config, "image", "Image");
@@ -30945,7 +31014,7 @@ function extractImage(config) {
   return void 0;
 }
 function extractDigest(config) {
-  const direct = stringField(config, "digest", "Digest", "imageDigest", "ImageID", "Id");
+  const direct = stringField(config, "digest", "Digest", "imageDigest", "ImageID");
   if (direct?.includes("sha256:")) {
     return direct.slice(direct.indexOf("sha256:"));
   }
@@ -30958,6 +31027,9 @@ function extractDigest(config) {
   return void 0;
 }
 function imageMatches(actual, expected, digest) {
+  if (!actual && !digest) {
+    return false;
+  }
   if (actual === expected) {
     return true;
   }
@@ -30975,6 +31047,12 @@ function digestOf(value) {
 function isRunning(container) {
   const state = container.currentState ?? "";
   return state.startsWith("Running");
+}
+function isDockerRunning(container) {
+  if (isRunning(container)) {
+    return true;
+  }
+  return (container.state ?? "").toLowerCase() === "running";
 }
 function isFailed(container) {
   const state = `${container.currentState ?? ""} ${container.state ?? ""}`.toLowerCase();
@@ -30994,21 +31072,25 @@ function taskError(container) {
 function taskKey(container) {
   return container.taskId || container.containerId || container.name || "";
 }
-function serviceNameOf(container) {
-  return container.serviceName || container.name || "";
+function swarmServiceName(container, appName) {
+  const candidates = [container.serviceName, container.name];
+  for (const candidate of candidates) {
+    const parsed = parseSwarmServiceName(candidate, appName);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  return "";
 }
-function filterServices(containers, desired) {
+function filterServices(containers, desired, appName) {
   if (desired.length === 0) {
     return containers;
   }
   const names = new Set(desired.map((item) => item.name));
-  return containers.filter((item) => {
-    const service = serviceNameOf(item);
-    return [...names].some((name) => service === name || service.endsWith(`_${name}`) || service.includes(name));
-  });
+  return containers.filter((item) => names.has(swarmServiceName(item, appName)));
 }
-function inferServices(containers) {
-  const names = [...new Set(containers.map(serviceNameOf).filter(Boolean))];
+function inferServices(containers, appName) {
+  const names = [...new Set(containers.map((item) => swarmServiceName(item, appName)).filter(Boolean))];
   if (names.length === 0) {
     return [{ name: "" }];
   }

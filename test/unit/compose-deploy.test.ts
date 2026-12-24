@@ -36,14 +36,27 @@ describe("compose-deploy", () => {
       if (href.includes("docker.getStackContainersByAppName")) {
         return json([
           {
-            containerId: deployed ? "task_new" : "task_old",
+            containerId: deployed ? "tasknew1" : "taskold1",
+            name: deployed ? "web_web.1.tasknew1" : "web_web.1.taskold1",
             currentState: "Running 1 second ago",
             image: "ghcr.io/acme/web:2",
-            serviceName: "web",
+          },
+        ]);
+      }
+      if (href.includes("docker.getContainersByAppNameMatch")) {
+        return json([
+          {
+            containerId: deployed ? "ctr_new" : "ctr_old",
+            name: deployed ? "web_web.1.tasknew1" : "web_web.1.taskold1",
+            state: "running",
           },
         ]);
       }
       if (href.includes("docker.getConfig")) {
+        const containerId = new URL(href).searchParams.get("containerId");
+        if (containerId !== "ctr_new" && containerId !== "ctr_old") {
+          return Promise.resolve(new Response(JSON.stringify({ message: "not a container id" }), { status: 404 }));
+        }
         return json({ Config: { Image: "ghcr.io/acme/web:2" } });
       }
       if (href.includes("domain.byComposeId")) {

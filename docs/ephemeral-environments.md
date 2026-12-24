@@ -8,12 +8,16 @@ Create preview stacks whose `compose-name` or `app-name` starts with `ephemeral-
 
 ## Description metadata
 
-Store lifecycle fields in the compose `description`, one `key=value` per line:
+Store lifecycle fields in the compose `description` as newline `key=value` lines or as a semicolon-separated list:
 
 ```text
 kind=preview
 branch=feature-login
 expiresAt=2026-12-27T15:00:00Z
+```
+
+```text
+expiresAt=2026-12-27T15:00:00Z; branch=feature-login; kind=preview; uid=pr-42
 ```
 
 `ephemeral-cleanup` deletes a matching stack only when `expiresAt` is a timestamp in the past. Optional filters:

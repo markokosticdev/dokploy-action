@@ -12,17 +12,17 @@ export function parseDescriptionMetadata(description: string | null | undefined)
   if (!description) {
     return { fields };
   }
-  for (const rawLine of description.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) {
+  for (const rawPart of description.split(/[\r\n;]+/)) {
+    const part = rawPart.trim();
+    if (part === "" || part.startsWith("#")) {
       continue;
     }
-    const separator = line.indexOf("=");
+    const separator = part.indexOf("=");
     if (separator <= 0) {
       continue;
     }
-    const key = line.slice(0, separator).trim();
-    const value = line.slice(separator + 1).trim();
+    const key = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
     if (key) {
       fields[key] = value;
     }

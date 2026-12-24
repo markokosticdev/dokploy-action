@@ -44,6 +44,9 @@ interface ServiceProgress {
   sawStateChange: boolean;
   sawVersionChange: boolean;
   sawImageChange: boolean;
+  baselineVersion?: number;
+  baselineImage?: string;
+  baselineState?: string;
 }
 
 const SWARM_TASK_NAME = /^(.+)\.(\d+)\.([A-Za-z0-9_-]+)$/;
@@ -331,18 +334,22 @@ async function waitForServiceRollout(options: {
         if (IN_PROGRESS_STATES.has(state)) {
           tracker.sawUpdating = true;
         }
-        if (snapshot?.updateState !== undefined && inspect.updateState !== snapshot.updateState) {
-          tracker.sawStateChange = true;
-        }
-        if (
-          snapshot?.versionIndex !== undefined &&
-          inspect.versionIndex !== undefined &&
-          inspect.versionIndex !== snapshot.versionIndex
-        ) {
-          tracker.sawVersionChange = true;
-        }
-        if (snapshot?.image && inspect.image && inspect.image !== snapshot.image) {
-          tracker.sawImageChange = true;
+        if (snapshot) {
+          if (snapshot.updateState !== undefined && inspect.updateState !== snapshot.updateState) {
+            tracker.sawStateChange = true;
+          }
+          if (
+            snapshot.versionIndex !== undefined &&
+            inspect.versionIndex !== undefined &&
+            inspect.versionIndex !== snapshot.versionIndex
+          ) {
+            tracker.sawVersionChange = true;
+          }
+          if (snapshot.image && inspect.image && inspect.image !== snapshot.image) {
+            tracker.sawImageChange = true;
+          }
+        } else if (options.previous.snapshotFailed) {
+          observeBaselineProgress(tracker, inspect, state);
         }
         progress.set(service.name, tracker);
 
@@ -394,8 +401,12 @@ async function waitForServiceRollout(options: {
           }
         }
 
-        const requireProgress = (options.requireProgress ?? true) && !options.previous.snapshotFailed;
-        if (requireProgress && !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage)) {
+        const requireProgress = options.requireProgress ?? true;
+        const firstDeploy = !options.previous.snapshotFailed && snapshot === undefined;
+        if (
+          requireProgress &&
+          !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage, firstDeploy)
+        ) {
           allStable = false;
           continue;
         }
@@ -540,15 +551,14 @@ async function inspectService(
     if (!record) {
       return undefined;
     }
-    const image = extractServiceImage(record) ?? extractContainerImage(record);
-    if (!image && !isRecord(record.Spec) && !isRecord(record.spec) && !record.UpdateStatus && !record.Version) {
+    if (!isSwarmServiceInspect(record)) {
       return undefined;
     }
     return {
       name: serviceName,
       versionIndex: extractVersionIndex(record),
       updateState: extractUpdateState(record),
-      image,
+      image: extractServiceImage(record),
       replicas: extractReplicas(record),
     };
   } catch (error) {
@@ -615,7 +625,11 @@ function hasObservedProgress(
   inspect: ServiceInspect,
   expectedImage: string | undefined,
   checkImage: boolean,
+  firstDeploy: boolean,
 ): boolean {
+  if (firstDeploy) {
+    return true;
+  }
   if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange) {
     return true;
   }
@@ -647,6 +661,39 @@ function swarmServiceTarget(appName: string, serviceName: string): string {
     return serviceName;
   }
   return `${appName}_${serviceName}`;
+}
+
+function observeBaselineProgress(tracker: ServiceProgress, inspect: ServiceInspect, state: string): void {
+  if (tracker.baselineVersion === undefined && inspect.versionIndex !== undefined) {
+    tracker.baselineVersion = inspect.versionIndex;
+  } else if (
+    tracker.baselineVersion !== undefined &&
+    inspect.versionIndex !== undefined &&
+    inspect.versionIndex !== tracker.baselineVersion
+  ) {
+    tracker.sawVersionChange = true;
+  }
+  if (tracker.baselineImage === undefined && inspect.image) {
+    tracker.baselineImage = inspect.image;
+  } else if (tracker.baselineImage && inspect.image && inspect.image !== tracker.baselineImage) {
+    tracker.sawImageChange = true;
+  }
+  if (tracker.baselineState === undefined) {
+    tracker.baselineState = state;
+  } else if (state !== tracker.baselineState) {
+    tracker.sawStateChange = true;
+  }
+}
+
+function isSwarmServiceInspect(record: Record<string, unknown>): boolean {
+  return (
+    isRecord(record.Spec) ||
+    isRecord(record.spec) ||
+    record.UpdateStatus !== undefined ||
+    record.updateStatus !== undefined ||
+    isRecord(record.Version) ||
+    isRecord(record.version)
+  );
 }
 
 function extractVersionIndex(record: Record<string, unknown>): number | undefined {

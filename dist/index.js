@@ -31123,14 +31123,18 @@ async function waitForServiceRollout(options) {
         if (IN_PROGRESS_STATES.has(state)) {
           tracker.sawUpdating = true;
         }
-        if (snapshot?.updateState !== void 0 && inspect.updateState !== snapshot.updateState) {
-          tracker.sawStateChange = true;
-        }
-        if (snapshot?.versionIndex !== void 0 && inspect.versionIndex !== void 0 && inspect.versionIndex !== snapshot.versionIndex) {
-          tracker.sawVersionChange = true;
-        }
-        if (snapshot?.image && inspect.image && inspect.image !== snapshot.image) {
-          tracker.sawImageChange = true;
+        if (snapshot) {
+          if (snapshot.updateState !== void 0 && inspect.updateState !== snapshot.updateState) {
+            tracker.sawStateChange = true;
+          }
+          if (snapshot.versionIndex !== void 0 && inspect.versionIndex !== void 0 && inspect.versionIndex !== snapshot.versionIndex) {
+            tracker.sawVersionChange = true;
+          }
+          if (snapshot.image && inspect.image && inspect.image !== snapshot.image) {
+            tracker.sawImageChange = true;
+          }
+        } else if (options.previous.snapshotFailed) {
+          observeBaselineProgress(tracker, inspect, state);
         }
         progress.set(service.name, tracker);
         const updateStarted = tracker.sawUpdating || tracker.sawStateChange || tracker.sawVersionChange || tracker.sawImageChange;
@@ -31170,8 +31174,9 @@ async function waitForServiceRollout(options) {
             continue;
           }
         }
-        const requireProgress = (options.requireProgress ?? true) && !options.previous.snapshotFailed;
-        if (requireProgress && !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage)) {
+        const requireProgress = options.requireProgress ?? true;
+        const firstDeploy = !options.previous.snapshotFailed && snapshot === void 0;
+        if (requireProgress && !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage, firstDeploy)) {
           allStable = false;
           continue;
         }
@@ -31282,15 +31287,14 @@ async function inspectService(client, appName, serviceName, serverId) {
     if (!record) {
       return void 0;
     }
-    const image = extractServiceImage(record) ?? extractContainerImage(record);
-    if (!image && !isRecord(record.Spec) && !isRecord(record.spec) && !record.UpdateStatus && !record.Version) {
+    if (!isSwarmServiceInspect(record)) {
       return void 0;
     }
     return {
       name: serviceName,
       versionIndex: extractVersionIndex(record),
       updateState: extractUpdateState(record),
-      image,
+      image: extractServiceImage(record),
       replicas: extractReplicas(record)
     };
   } catch (error) {
@@ -31342,7 +31346,10 @@ async function assertExpectedImage(client, expectedImage, appName, serverId, des
   }
   return { ready: true };
 }
-function hasObservedProgress(tracker, inspect, expectedImage, checkImage) {
+function hasObservedProgress(tracker, inspect, expectedImage, checkImage, firstDeploy) {
+  if (firstDeploy) {
+    return true;
+  }
   if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange) {
     return true;
   }
@@ -31362,6 +31369,26 @@ function swarmServiceTarget(appName, serviceName) {
     return serviceName;
   }
   return `${appName}_${serviceName}`;
+}
+function observeBaselineProgress(tracker, inspect, state) {
+  if (tracker.baselineVersion === void 0 && inspect.versionIndex !== void 0) {
+    tracker.baselineVersion = inspect.versionIndex;
+  } else if (tracker.baselineVersion !== void 0 && inspect.versionIndex !== void 0 && inspect.versionIndex !== tracker.baselineVersion) {
+    tracker.sawVersionChange = true;
+  }
+  if (tracker.baselineImage === void 0 && inspect.image) {
+    tracker.baselineImage = inspect.image;
+  } else if (tracker.baselineImage && inspect.image && inspect.image !== tracker.baselineImage) {
+    tracker.sawImageChange = true;
+  }
+  if (tracker.baselineState === void 0) {
+    tracker.baselineState = state;
+  } else if (state !== tracker.baselineState) {
+    tracker.sawStateChange = true;
+  }
+}
+function isSwarmServiceInspect(record) {
+  return isRecord(record.Spec) || isRecord(record.spec) || record.UpdateStatus !== void 0 || record.updateStatus !== void 0 || isRecord(record.Version) || isRecord(record.version);
 }
 function extractVersionIndex(record) {
   if (isRecord(record.Version)) {

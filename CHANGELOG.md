@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.4
+
+- Keep the Swarm progress requirement after a failed pre-deploy snapshot.
+- Treat a first deploy as progress when a successful snapshot had no record for the service.
+- Accept service inspect payloads only when they include Swarm service fields.
+
 ## 1.0.3
 
 - Default Swarm verification to service inspect (`UpdateStatus`, `Version.Index`, replicas, and spec image).

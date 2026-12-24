@@ -1,0 +1,119 @@
+name: Load actions
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  load-actions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Start mock Dokploy API
+        run: |
+          node scripts/ci-mock-dokploy.mjs &
+          echo $! > /tmp/mock-dokploy.pid
+          for _ in $(seq 1 50); do
+            if curl -sf http://127.0.0.1:18080/health >/dev/null; then
+              exit 0
+            fi
+            sleep 0.1
+          done
+          echo "Mock Dokploy API did not become ready" >&2
+          exit 1
+      - name: Load root action
+        uses: ./
+        with:
+          action: compose-deploy
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          compose-id: cmp_ci
+      - name: Load compose/deploy
+        uses: ./compose/deploy
+        with:
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          compose-id: cmp_ci
+      - name: Load compose/ensure
+        uses: ./compose/ensure
+        with:
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          compose-name: web
+          environment-id: env_ci
+      - name: Load compose/destroy
+        uses: ./compose/destroy
+        with:
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          compose-id: cmp_ci
+      - name: Load compose/cleanup-expired
+        uses: ./compose/cleanup-expired
+        with:
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          project-id: prj_ci
+          environment-id: env_ci
+      - name: Load application/deploy
+        uses: ./application/deploy
+        with:
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          application-id: app_ci
+      - name: Load domain/ensure
+        uses: ./domain/ensure
+        with:
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          host: web.example.com
+          compose-id: cmp_ci
+      - name: Load preview/cleanup
+        uses: ./preview/cleanup
+        with:
+          dokploy-url: http://127.0.0.1:18080
+          api-key: dummy-api-key
+          allow-insecure-http: true
+          dry-run: true
+          retries: 0
+          summary: false
+          project-id: prj_ci
+          environment-id: env_ci
+      - name: Stop mock Dokploy API
+        if: always()
+        run: |
+          if [ -f /tmp/mock-dokploy.pid ]; then
+            kill "$(cat /tmp/mock-dokploy.pid)" || true
+          fi

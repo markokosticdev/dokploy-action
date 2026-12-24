@@ -23,3 +23,6 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run check:dist
+
+  load-actions:
+    uses: ./.github/workflows/load-actions.yml

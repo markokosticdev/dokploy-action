@@ -8,7 +8,7 @@
 
 ## Redaction
 
-Environment values, refresh tokens, passwords, and API keys are redacted from logs, job summaries, outputs, and pull request comments.
+Environment values, refresh tokens, passwords, API keys, Bearer tokens, credentialed URLs, and private key blocks are redacted from logs, job summaries, outputs, and pull request comments. Deployment logs attached after a failed wait keep a trailing line window.
 
 ## Mutation safety
 
@@ -24,4 +24,4 @@ Use a Dokploy API key scoped to the projects the workflow must manage. Keep prod
 
 ## Supply chain
 
-Third-party GitHub Actions in this repository are pinned to full commit SHAs. The runtime bundle is committed at `dist/index.js` with `dist/index.js.map` and `dist/package.json`, and verified in CI. Each sub-action alias loads that bundle from a local `index.js` entrypoint.
+Pin this action to a full 40-character commit SHA of a tagged release, with a `# v1.0.x` comment on the same line. Do not float on `@v1`. Third-party GitHub Actions in this repository are pinned to full commit SHAs. The runtime bundle is committed at `dist/index.js` with `dist/index.js.map` and `dist/package.json`, and verified in CI. Each sub-action alias loads that bundle from a local `index.js` entrypoint. CI loads the root action and every sub-action through `uses:` so GitHub Actions validates each manifest.

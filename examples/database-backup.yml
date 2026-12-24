@@ -9,7 +9,7 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     steps:
-      - uses: markokosticdev/dokploy-action@v1
+      - uses: markokosticdev/dokploy-action@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8
         id: backup
         with:
           action: backup-run

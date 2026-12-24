@@ -8,7 +8,7 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - uses: markokosticdev/dokploy-action/application/deploy@v1
+      - uses: markokosticdev/dokploy-action/application/deploy@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8
         with:
           dokploy-url: ${{ vars.DOKPLOY_URL }}
           api-key: ${{ secrets.DOKPLOY_API_KEY }}

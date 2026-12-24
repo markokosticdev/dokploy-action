@@ -4,8 +4,10 @@ GitHub Action for deploying and managing [Dokploy](https://dokploy.com) projects
 
 Use the root action with an `action` selector, or a focused sub-action alias. Both share the same runtime.
 
+Pin `uses:` to a full 40-character commit SHA of a tagged release, and keep a `# v1.0.x` comment on the same line. Do not float on `@v1` or another moving tag. The snippets and [`examples/`](examples/) currently pin `73236615d0a385b6a8538983e465dcb15ed75ddc` (`v1.0.8`). After a newer release is tagged, replace that SHA with the commit SHA of the release you intend to run.
+
 ```yaml
-- uses: markokosticdev/dokploy-action@v1
+- uses: markokosticdev/dokploy-action@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8
   with:
     action: compose-deploy
     dokploy-url: ${{ vars.DOKPLOY_URL }}
@@ -26,13 +28,13 @@ Sub-action aliases:
 
 | Alias | Operation |
 | --- | --- |
-| `markokosticdev/dokploy-action/compose/deploy@v1` | `compose-deploy` |
-| `markokosticdev/dokploy-action/compose/ensure@v1` | `compose-ensure` |
-| `markokosticdev/dokploy-action/compose/destroy@v1` | `compose-destroy` |
-| `markokosticdev/dokploy-action/compose/cleanup-expired@v1` | `ephemeral-cleanup` |
-| `markokosticdev/dokploy-action/application/deploy@v1` | `application-deploy` |
-| `markokosticdev/dokploy-action/domain/ensure@v1` | `domain-ensure` |
-| `markokosticdev/dokploy-action/preview/cleanup@v1` | `ephemeral-cleanup` |
+| `markokosticdev/dokploy-action/compose/deploy@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8` | `compose-deploy` |
+| `markokosticdev/dokploy-action/compose/ensure@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8` | `compose-ensure` |
+| `markokosticdev/dokploy-action/compose/destroy@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8` | `compose-destroy` |
+| `markokosticdev/dokploy-action/compose/cleanup-expired@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8` | `ephemeral-cleanup` |
+| `markokosticdev/dokploy-action/application/deploy@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8` | `application-deploy` |
+| `markokosticdev/dokploy-action/domain/ensure@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8` | `domain-ensure` |
+| `markokosticdev/dokploy-action/preview/cleanup@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8` | `ephemeral-cleanup` |
 
 ## Examples
 
@@ -100,7 +102,7 @@ npm run build
 npm test
 ```
 
-`dist/index.js`, `dist/index.js.map`, and `dist/package.json` are committed. Each sub-action also commits a local `index.js` entrypoint. CI rebuilds the bundle and fails if the committed `dist/` files are stale.
+`dist/index.js`, `dist/index.js.map`, and `dist/package.json` are committed. Each sub-action also commits a local `index.js` entrypoint. CI rebuilds the bundle and fails if the committed `dist/` files are stale. CI also loads the root action and every sub-action through `uses:` so GitHub Actions validates each `action.yml` and entrypoint.
 
 ## License
 

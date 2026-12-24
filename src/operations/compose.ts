@@ -1,4 +1,5 @@
 import { writeFile } from "node:fs/promises";
+import { sanitizeDeploymentLogs } from "../client/redact.js";
 import { mergeEnv } from "../env/merge.js";
 import { asId } from "../util/id.js";
 import { ActionError } from "../errors.js";
@@ -9,7 +10,7 @@ import { waitForNewDeployment, deploymentIds } from "../wait/deployment.js";
 import { waitForHealthUrl } from "../wait/health.js";
 import { snapshotSwarm, waitForSwarmRollout } from "../wait/swarm.js";
 import type { OperationContext } from "./context.js";
-import { healthTimeoutMs, pollMs, skipped, success, timeoutMs } from "./context.js";
+import { healthTimeoutMs, inputSecrets, pollMs, skipped, success, timeoutMs } from "./context.js";
 import { runDownBeforeDelete } from "./down.js";
 import {
   createdResult,
@@ -606,7 +607,8 @@ async function attachDeploymentLogs(ctx: OperationContext, composeId: string): P
       return;
     }
     const logs = await ctx.client.readDeploymentLogs(latest.deploymentId, ctx.inputs.tail);
-    ctx.log.warning(`Deployment logs for ${latest.deploymentId}:\n${logs}`);
+    const sanitized = sanitizeDeploymentLogs(logs, inputSecrets(ctx.inputs));
+    ctx.log.warning(`Deployment logs for ${latest.deploymentId}:\n${sanitized}`);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     ctx.log.debug(`Unable to fetch deployment logs: ${message}`);

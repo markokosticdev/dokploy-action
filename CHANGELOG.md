@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.9
+
+- Ignore a stale pre-deploy `error` status until the new deployment has been observed as `running`.
+- Load the root action and all seven sub-actions in CI and release through `uses:` so GitHub Actions validates every `action.yml` and entrypoint.
+- Redact secret-like deployment log values on failure and keep a trailing line window.
+- Document pinning `uses:` to a full 40-character commit SHA with a `# v1.0.x` comment.
+
 ## 1.0.8
 
 - Remove `runs.env` from every Node sub-action manifest. `runs.env` is valid only for `using: docker`.

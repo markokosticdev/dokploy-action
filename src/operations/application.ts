@@ -1,3 +1,4 @@
+import { sanitizeDeploymentLogs } from "../client/redact.js";
 import { mergeEnv } from "../env/merge.js";
 import { asId } from "../util/id.js";
 import { ActionError } from "../errors.js";
@@ -7,7 +8,7 @@ import type { ApplicationRecord, OperationResult } from "../types.js";
 import { deploymentIds, waitForNewDeployment } from "../wait/deployment.js";
 import { waitForHealthUrl } from "../wait/health.js";
 import type { OperationContext } from "./context.js";
-import { pollMs, success, timeoutMs } from "./context.js";
+import { inputSecrets, pollMs, success, timeoutMs } from "./context.js";
 import {
   createdResult,
   mutate,
@@ -291,7 +292,8 @@ export async function deployApplication(ctx: OperationContext): Promise<Operatio
       const latest = (await ctx.client.listApplicationDeployments(application.applicationId))[0];
       if (latest) {
         const logs = await ctx.client.readDeploymentLogs(latest.deploymentId, ctx.inputs.tail);
-        ctx.log.warning(`Deployment logs for ${latest.deploymentId}:\n${logs}`);
+        const sanitized = sanitizeDeploymentLogs(logs, inputSecrets(ctx.inputs));
+        ctx.log.warning(`Deployment logs for ${latest.deploymentId}:\n${sanitized}`);
       }
       throw error;
     }

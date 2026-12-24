@@ -46,7 +46,9 @@ export async function waitForNewDeployment(options: {
         }
       } else if (options.fallbackStatus) {
         const fallback = (await options.fallbackStatus())?.toLowerCase();
-        if (fallback && (fallback === "running" || fallbackFailure.has(fallback))) {
+        // Only `running` proves this deploy started. A leftover `error` from the
+        // previous deploy must not count as progress or as a new failure.
+        if (fallback === "running") {
           sawProgress = true;
         }
         if (fallback && fallbackFailure.has(fallback) && sawProgress) {

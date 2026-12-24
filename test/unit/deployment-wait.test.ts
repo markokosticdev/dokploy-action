@@ -48,6 +48,76 @@ describe("deployment wait", () => {
     expect(result.deploymentId).toBe("");
   });
 
+  it("does not fail a new deploy on a stale pre-deploy error that later becomes running then done", async () => {
+    const client = dummyClient();
+    const statuses = ["error", "running", "done"];
+    let index = 0;
+    const result = await waitForNewDeployment({
+      client,
+      previousIds: new Set(["dep_old"]),
+      list: () => Promise.resolve([{ deploymentId: "dep_old", status: "error" }]),
+      timeoutMs: 10,
+      pollIntervalMs: 1,
+      clock: advancingClock(),
+      fallbackStatus: () => {
+        const current = statuses[Math.min(index, statuses.length - 1)] ?? "done";
+        index += 1;
+        return Promise.resolve(current);
+      },
+      fallbackSuccess: ["done", "idle"],
+      fallbackFailure: ["error"],
+    });
+    expect(result.status).toBe("done");
+    expect(index).toBeGreaterThanOrEqual(3);
+  });
+
+  it("fails after a stale pre-deploy error once the new deploy has run and then errors", async () => {
+    const client = dummyClient();
+    const statuses = ["error", "running", "error"];
+    let index = 0;
+    await expect(
+      waitForNewDeployment({
+        client,
+        previousIds: new Set(["dep_old"]),
+        list: () => Promise.resolve([{ deploymentId: "dep_old", status: "error" }]),
+        timeoutMs: 10,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+        fallbackStatus: () => {
+          const current = statuses[Math.min(index, statuses.length - 1)] ?? "error";
+          index += 1;
+          return Promise.resolve(current);
+        },
+        fallbackSuccess: ["done", "idle"],
+        fallbackFailure: ["error"],
+      }),
+    ).rejects.toMatchObject({ status: "failed" });
+    expect(index).toBeGreaterThanOrEqual(3);
+  });
+
+  it("treats a genuine fallback error as failure after running", async () => {
+    const client = dummyClient();
+    const statuses = ["running", "error"];
+    let index = 0;
+    await expect(
+      waitForNewDeployment({
+        client,
+        previousIds: new Set(["dep_old"]),
+        list: () => Promise.resolve([{ deploymentId: "dep_old", status: "done" }]),
+        timeoutMs: 10,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+        fallbackStatus: () => {
+          const current = statuses[Math.min(index, statuses.length - 1)] ?? "error";
+          index += 1;
+          return Promise.resolve(current);
+        },
+        fallbackSuccess: ["done", "idle"],
+        fallbackFailure: ["error"],
+      }),
+    ).rejects.toMatchObject({ status: "failed" });
+  });
+
   it("treats composeStatus error as failure after progress", async () => {
     const client = dummyClient();
     let status = "running";

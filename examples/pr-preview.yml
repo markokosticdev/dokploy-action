@@ -15,7 +15,7 @@ jobs:
       - name: Compute preview expiry
         id: expiry
         run: echo "expires_at=$(date -u -d '+72 hours' +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-      - uses: markokosticdev/dokploy-action/compose/ensure@v1
+      - uses: markokosticdev/dokploy-action/compose/ensure@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8
         with:
           dokploy-url: ${{ vars.DOKPLOY_URL }}
           api-key: ${{ secrets.DOKPLOY_API_KEY }}
@@ -36,7 +36,7 @@ jobs:
             branch=${{ github.head_ref }}
             expiresAt=${{ steps.expiry.outputs.expires_at }}
           description-match: branch=${{ github.head_ref }}
-      - uses: markokosticdev/dokploy-action/compose/deploy@v1
+      - uses: markokosticdev/dokploy-action/compose/deploy@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8
         with:
           dokploy-url: ${{ vars.DOKPLOY_URL }}
           api-key: ${{ secrets.DOKPLOY_API_KEY }}
@@ -52,7 +52,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest
     steps:
-      - uses: markokosticdev/dokploy-action/compose/destroy@v1
+      - uses: markokosticdev/dokploy-action/compose/destroy@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8
         with:
           dokploy-url: ${{ vars.DOKPLOY_URL }}
           api-key: ${{ secrets.DOKPLOY_API_KEY }}
@@ -68,7 +68,7 @@ jobs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
-      - uses: markokosticdev/dokploy-action/preview/cleanup@v1
+      - uses: markokosticdev/dokploy-action/preview/cleanup@73236615d0a385b6a8538983e465dcb15ed75ddc # v1.0.8
         with:
           dokploy-url: ${{ vars.DOKPLOY_URL }}
           api-key: ${{ secrets.DOKPLOY_API_KEY }}

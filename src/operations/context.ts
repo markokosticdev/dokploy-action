@@ -55,3 +55,14 @@ export function healthTimeoutMs(inputs: ActionInputs): number {
 export function pollMs(inputs: ActionInputs): number {
   return Math.max(1, inputs.pollInterval) * 1000;
 }
+
+export function inputSecrets(inputs: ActionInputs): string[] {
+  return [
+    inputs.apiKey,
+    inputs.githubToken,
+    inputs.databasePassword,
+    inputs.databaseRootPassword,
+    inputs.password,
+    inputs.dockerPassword,
+  ].filter((value): value is string => Boolean(value));
+}

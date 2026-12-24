@@ -63,23 +63,31 @@ export async function snapshotSwarm(
     log?: SwarmWaitLogger;
   },
 ): Promise<SwarmSnapshot> {
-  try {
-    const containers = await listRolloutContainers(client, appName, serverId);
-    const desired = parseSwarmServices(options?.swarmServices);
-    const services =
-      (options?.verification ?? "service") === "service"
-        ? await snapshotServices(client, appName, serverId, desired, containers)
-        : [];
-    return {
-      containers,
-      taskIds: containers.map(taskKey).filter((value) => value.length > 0),
-      services,
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    options?.log?.warning(`Swarm pre-deploy snapshot failed: ${message}`);
-    return { containers: [], taskIds: [], services: [], snapshotFailed: true };
+  const attempts = 3;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const containers = await listRolloutContainers(client, appName, serverId);
+      const desired = parseSwarmServices(options?.swarmServices);
+      const services =
+        (options?.verification ?? "service") === "service"
+          ? await snapshotServices(client, appName, serverId, desired, containers)
+          : [];
+      return {
+        containers,
+        taskIds: containers.map(taskKey).filter((value) => value.length > 0),
+        services,
+      };
+    } catch (error) {
+      lastError = error;
+      if (isFailFastPollError(error) || !isTransientPollError(error) || attempt === attempts - 1) {
+        break;
+      }
+    }
   }
+  const message = lastError instanceof Error ? lastError.message : String(lastError);
+  options?.log?.warning(`Swarm pre-deploy snapshot failed: ${message}`);
+  return { containers: [], taskIds: [], services: [], snapshotFailed: true };
 }
 
 export async function waitForSwarmRollout(options: {
@@ -348,7 +356,7 @@ async function waitForServiceRollout(options: {
           if (snapshot.image && inspect.image && inspect.image !== snapshot.image) {
             tracker.sawImageChange = true;
           }
-        } else if (options.previous.snapshotFailed) {
+        } else if (options.previous.snapshotFailed || hadRunningTasks(options.previous, service.name, options.appName)) {
           observeBaselineProgress(tracker, inspect, state);
         }
         progress.set(service.name, tracker);
@@ -402,10 +410,20 @@ async function waitForServiceRollout(options: {
         }
 
         const requireProgress = options.requireProgress ?? true;
-        const firstDeploy = !options.previous.snapshotFailed && snapshot === undefined;
+        const firstDeploy =
+          !options.previous.snapshotFailed &&
+          snapshot === undefined &&
+          !hadRunningTasks(options.previous, service.name, options.appName);
         if (
           requireProgress &&
-          !hasObservedProgress(tracker, inspect, options.expectedImage, checkImage, firstDeploy)
+          !hasObservedProgress(
+            tracker,
+            inspect,
+            options.expectedImage,
+            checkImage,
+            firstDeploy,
+            Boolean(options.previous.snapshotFailed),
+          )
         ) {
           allStable = false;
           continue;
@@ -523,7 +541,7 @@ async function snapshotServices(
   const services = resolveDesiredServices(desired, containers, appName);
   const snapshots: SwarmServiceSnapshot[] = [];
   for (const service of services) {
-    const inspect = await inspectService(client, appName, service.name, serverId);
+    const inspect = await inspectServiceWithRetry(client, appName, service.name, serverId);
     if (!inspect) {
       continue;
     }
@@ -536,6 +554,22 @@ async function snapshotServices(
     });
   }
   return snapshots;
+}
+
+async function inspectServiceWithRetry(
+  client: DokployClient,
+  appName: string,
+  serviceName: string,
+  serverId?: string,
+): Promise<ServiceInspect | undefined> {
+  const attempts = 3;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const inspect = await inspectService(client, appName, serviceName, serverId);
+    if (inspect) {
+      return inspect;
+    }
+  }
+  return undefined;
 }
 
 async function inspectService(
@@ -626,11 +660,15 @@ function hasObservedProgress(
   expectedImage: string | undefined,
   checkImage: boolean,
   firstDeploy: boolean,
+  snapshotFailed: boolean,
 ): boolean {
   if (firstDeploy) {
     return true;
   }
-  if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange) {
+  if (tracker.sawVersionChange || tracker.sawUpdating || tracker.sawImageChange || tracker.sawStateChange) {
+    return true;
+  }
+  if (snapshotFailed && ((inspect.updateState ?? "completed").toLowerCase() === "completed" || !inspect.updateState)) {
     return true;
   }
   if (
@@ -664,25 +702,37 @@ function swarmServiceTarget(appName: string, serviceName: string): string {
 }
 
 function observeBaselineProgress(tracker: ServiceProgress, inspect: ServiceInspect, state: string): void {
-  if (tracker.baselineVersion === undefined && inspect.versionIndex !== undefined) {
-    tracker.baselineVersion = inspect.versionIndex;
-  } else if (
+  const completed = state === "" || state === "completed";
+  if (!completed) {
+    if (tracker.baselineVersion === undefined && inspect.versionIndex !== undefined) {
+      tracker.baselineVersion = inspect.versionIndex;
+    }
+    if (tracker.baselineImage === undefined && inspect.image) {
+      tracker.baselineImage = inspect.image;
+    }
+    if (tracker.baselineState === undefined) {
+      tracker.baselineState = state;
+    }
+  }
+  if (
     tracker.baselineVersion !== undefined &&
     inspect.versionIndex !== undefined &&
     inspect.versionIndex !== tracker.baselineVersion
   ) {
     tracker.sawVersionChange = true;
   }
-  if (tracker.baselineImage === undefined && inspect.image) {
-    tracker.baselineImage = inspect.image;
-  } else if (tracker.baselineImage && inspect.image && inspect.image !== tracker.baselineImage) {
+  if (tracker.baselineImage && inspect.image && inspect.image !== tracker.baselineImage) {
     tracker.sawImageChange = true;
   }
-  if (tracker.baselineState === undefined) {
-    tracker.baselineState = state;
-  } else if (state !== tracker.baselineState) {
+  if (tracker.baselineState !== undefined && state !== tracker.baselineState) {
     tracker.sawStateChange = true;
   }
+}
+
+function hadRunningTasks(previous: SwarmSnapshot, serviceName: string, appName: string): boolean {
+  return previous.containers.some(
+    (item) => swarmServiceName(item, appName) === serviceName && isRunning(item),
+  );
 }
 
 function isSwarmServiceInspect(record: Record<string, unknown>): boolean {

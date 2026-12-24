@@ -30,8 +30,9 @@ Missing services are polled until the shared deadline.
 - `paused`, `rollback_completed`, and `rollback_paused` fail with `rolled-back` only after a new update has started (version or state changed from the pre-deploy snapshot).
 - If `Version.Index` and `UpdateStatus.State` are unchanged from a stale pre-deploy failure, the action keeps polling.
 - Stability requires observed progress: a version bump, an `updating` state, or an image change. The exception is a same-digest redeploy that already matches `expected-image` and is healthy.
-- A successful pre-deploy snapshot with no record for a service treats that service later appearing healthy as observed progress, so a first deploy can succeed.
-- A failed pre-deploy snapshot does not waive the progress requirement. An already-healthy unchanged service keeps polling until progress is observed or the wait times out.
+- A successful pre-deploy snapshot with no record for a service treats that service later appearing healthy as observed progress only when the snapshot also saw no running tasks for that service.
+- If pre-deploy tasks already existed, a missing service inspect is not a first deploy and cannot pass an unchanged completed service.
+- The pre-deploy snapshot is retried on transient errors. If it still fails, Swarm wait does not freeze the first completed inspect as the only baseline, so a rollout that finished during deploy wait can still succeed.
 - Service verification accepts a `docker.getConfig` payload only when it has Swarm service fields (`Spec`, `UpdateStatus`, or `Version`). Container inspect `Config.Image` and image IDs are not used.
 
 ## Task verification

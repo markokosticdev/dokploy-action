@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.5
+
+- Count a first deploy only when the successful snapshot saw no running tasks for that service.
+- Retry transient pre-deploy snapshot failures and allow a finished rollout to succeed after a failed snapshot.
+
 ## 1.0.4
 
 - Keep the Swarm progress requirement after a failed pre-deploy snapshot.

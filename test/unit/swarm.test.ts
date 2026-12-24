@@ -548,7 +548,36 @@ describe("waitForSwarmRollout service mode", () => {
     ).resolves.toHaveLength(1);
   });
 
-  it("times out when a failed snapshot leaves an unchanged completed service", async () => {
+  it("succeeds when a failed snapshot starts Swarm wait on the new completed version", async () => {
+    const client = serviceClient({
+      tasks: [
+        {
+          containerId: "task_new",
+          name: "shop_web.1.task_new",
+          currentState: "Running 1s",
+          serviceName: "shop_web.1.task_new",
+        },
+      ],
+      inspect: serviceInspect({ version: 8, state: "completed", image: "ghcr.io/acme/web:2" }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: { containers: [], taskIds: [], services: [], snapshotFailed: true },
+        expectedImage: "ghcr.io/acme/web:2",
+        swarmServices: "web",
+        verification: "service",
+        requireProgress: true,
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("does not treat a missing service snapshot as a first deploy when tasks already existed", async () => {
     const client = serviceClient({
       tasks: [
         {
@@ -564,7 +593,18 @@ describe("waitForSwarmRollout service mode", () => {
       waitForSwarmRollout({
         client,
         appName: "shop",
-        previous: { containers: [], taskIds: [], services: [], snapshotFailed: true },
+        previous: {
+          containers: [
+            {
+              containerId: "task_old",
+              name: "shop_web.1.task_old",
+              currentState: "Running 1s",
+              serviceName: "shop_web.1.task_old",
+            },
+          ],
+          taskIds: ["task_old"],
+          services: [],
+        },
         expectedImage: "ghcr.io/acme/web:1",
         swarmServices: "web",
         verification: "service",
@@ -946,6 +986,49 @@ describe("snapshotSwarm", () => {
     });
     expect(snapshot.snapshotFailed).toBe(true);
     expect(warnings[0]).toMatch(/snapshot failed/i);
+  });
+
+  it("retries a transient snapshot failure before giving up", async () => {
+    let calls = 0;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+      const href = requestUrl(url);
+      calls += 1;
+      if (calls === 1) {
+        return Promise.resolve(json({ message: "Remote command failed" }, 500));
+      }
+      if (href.includes("docker.getStackContainersByAppName")) {
+        return Promise.resolve(
+          json([
+            {
+              containerId: "task_old",
+              name: "shop_web.1.task_old",
+              currentState: "Running 1s",
+              serviceName: "shop_web.1.task_old",
+            },
+          ]),
+        );
+      }
+      if (href.includes("docker.getConfig")) {
+        return Promise.resolve(json(serviceInspect({ version: 4, state: "completed" })));
+      }
+      return Promise.resolve(json([]));
+    });
+    const client = new DokployClient({
+      baseUrl: "https://dokploy.example.com",
+      apiKey: "k",
+      requestTimeoutMs: 1000,
+      retries: 0,
+      allowInsecureHttp: false,
+      fetchImpl,
+    });
+    const snapshot = await snapshotSwarm(client, "shop", undefined, {
+      verification: "service",
+      swarmServices: "web",
+    });
+    expect(snapshot.snapshotFailed).toBeUndefined();
+    expect(snapshot.services).toEqual([
+      expect.objectContaining({ name: "web", versionIndex: 4, updateState: "completed" }),
+    ]);
   });
 });
 

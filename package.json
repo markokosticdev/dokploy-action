@@ -1,6 +1,6 @@
 {
   "name": "dokploy-action",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "GitHub Action to deploy and manage Dokploy projects, Compose stacks, applications, databases, and domains.",
   "license": "MIT",
   "author": "Marko Kostich",

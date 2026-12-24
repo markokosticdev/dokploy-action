@@ -207,6 +207,7 @@ export interface ContainerRecord {
   desiredState?: string;
   taskId?: string;
   serviceName?: string;
+  rolloutSource?: "task" | "container";
   [key: string]: unknown;
 }
 

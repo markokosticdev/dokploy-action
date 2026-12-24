@@ -164,6 +164,11 @@ export class DokployClient {
     return normalizeContainers(payload);
   }
 
+  async listServiceContainers(serviceName: string, serverId?: string): Promise<ContainerRecord[]> {
+    const payload = await this.get("docker.getServiceContainersByAppName", { appName: serviceName, serverId });
+    return normalizeContainers(payload);
+  }
+
   async listMatchingContainers(
     appName: string,
     appType?: "stack" | "docker-compose",
@@ -238,19 +243,30 @@ export function normalizeContainers(payload: unknown): ContainerRecord[] {
     .map((item) => {
       const containerId =
         stringField(item, "containerId", "ContainerId", "id", "Id", "taskId", "ID") ?? "";
+      const name = stringField(item, "name", "Name");
+      const taskId =
+        stringField(item, "taskId", "TaskId", "ID", "id") ?? taskIdFromName(name);
       return {
         ...item,
         containerId,
-        name: stringField(item, "name", "Name"),
+        name,
         state: stringField(item, "state", "State", "status", "Status"),
         status: stringField(item, "status", "Status", "currentState", "CurrentState"),
         image: stringField(item, "image", "Image"),
         node: stringField(item, "node", "Node"),
         currentState: stringField(item, "currentState", "CurrentState", "status", "Status"),
-        desiredState: stringField(item, "desiredState", "DesiredState"),
-        taskId: stringField(item, "taskId", "ID", "id"),
+        desiredState: stringField(item, "desiredState", "DesiredState", "state", "State"),
+        taskId,
         serviceName: stringField(item, "serviceName", "Service", "name"),
       } satisfies ContainerRecord;
     })
-    .filter((item) => item.containerId.length > 0 || Boolean(item.name));
+    .filter((item) => (item.containerId.length > 0 && item.containerId !== "No container id") || Boolean(item.name));
+}
+
+function taskIdFromName(name: string | undefined): string | undefined {
+  if (!name) {
+    return undefined;
+  }
+  const match = /\.(\d+)\.([A-Za-z0-9_-]+)$/.exec(name.replace(/^\//, ""));
+  return match?.[2];
 }

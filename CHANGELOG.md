@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.10
+
+- Discover Swarm services as `<appName>_<service>` and match two-part task names such as `<appName>_<service>.<slot>`.
+- Prefer live running containers, ignore historical shutdown tasks, and inspect `docker.getConfig` when list rows omit image fields.
+- Treat task or container ID changes as rollout progress when Dokploy omits `Version.Index` or `UpdateStatus.State`.
+- Include a secret-safe seen-versus-expected diagnostic when Swarm verification times out.
+
 ## 1.0.9
 
 - Ignore a stale pre-deploy `error` status until the new deployment has been observed as `running`.

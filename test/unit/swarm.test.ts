@@ -52,6 +52,9 @@ describe("swarm rollout evaluation", () => {
     expect(parseSwarmServiceName("shop_web.1.q7k2n9abcd", "shop")).toBe("web");
     expect(parseSwarmServiceName("shop_worker.1.r8m3p0efgh", "shop")).toBe("worker");
     expect(parseSwarmServiceName("shop_webhook.1.s9n4q1ijkl", "shop")).toBe("webhook");
+    expect(parseSwarmServiceName("shop_web.1", "shop")).toBe("web");
+    expect(parseSwarmServiceName("shop_worker.2", "shop")).toBe("worker");
+    expect(parseSwarmServiceName("shop-web-1", "shop")).toBe("web");
     const result = evaluateRollout(
       [
         container({
@@ -113,6 +116,49 @@ describe("swarm rollout evaluation", () => {
     expect(imageMatches("ghcr.io/acme/web@sha256:abc", "other@sha256:abc")).toBe(true);
     expect(imageMatches("sha256:abc", "ghcr.io/acme/web@sha256:abc")).toBe(false);
     expect(imageMatches("ghcr.io/acme/web:2@sha256:abcd", "ghcr.io/acme/web:2")).toBe(true);
+  });
+
+  it("ignores historical shutdown tasks when counting live replicas", () => {
+    const result = evaluateRollout(
+      [
+        container({
+          containerId: "oldfail",
+          name: "shop_web.1",
+          currentState: "Failed 2 hours ago",
+          state: "shutdown",
+          error: "task: non-zero exit (1)",
+        }),
+        container({
+          containerId: "olddown",
+          name: "shop_web.1",
+          currentState: "Shutdown 2 hours ago",
+          state: "shutdown",
+        }),
+        container({
+          containerId: "live1",
+          name: "shop_web.1",
+          currentState: "Running 12 seconds ago",
+          state: "running",
+        }),
+      ],
+      {
+        containers: [
+          container({
+            containerId: "oldfail",
+            name: "shop_web.1",
+            currentState: "Failed 2 hours ago",
+            state: "shutdown",
+            error: "task: non-zero exit (1)",
+          }),
+        ],
+        taskIds: ["oldfail", "olddown"],
+        services: [],
+      },
+      [{ name: "web", replicas: 1 }],
+      "shop",
+    );
+    expect(result.stable).toBe(true);
+    expect(result.rolledBack).toBe(false);
   });
 });
 
@@ -1031,6 +1077,377 @@ describe("snapshotSwarm", () => {
     ]);
   });
 });
+
+describe("live Dokploy Swarm API shapes", () => {
+  it("verifies a stack rollout from two-part task names and historical shutdown rows", async () => {
+    const client = liveDokployClient({
+      stack: [
+        liveStackTask("oldweb", "shop_web.1", "Shutdown 3 hours ago", "shutdown", "task: non-zero exit (1)"),
+        liveStackTask("oldapi", "shop_api.1", "Failed 3 hours ago", "shutdown", "No such image"),
+        liveStackTask("newweb", "shop_web.1", "Running 8 seconds ago", "running"),
+        liveStackTask("newapi", "shop_api.1", "Running 8 seconds ago", "running"),
+      ],
+      match: [
+        liveMatchContainer("ctrwebnew001", "shop_web.1.newweb"),
+        liveMatchContainer("ctrapinew001", "shop_api.1.newapi"),
+      ],
+      serviceTasks: {},
+      inspectFor: (id) => {
+        if (id === "shop_web" || id === "shop_api") {
+          return { Config: { Image: "ghcr.io/acme/web:2" }, Image: "sha256:deadbeef" };
+        }
+        return {
+          Config: { Image: "ghcr.io/acme/web:2" },
+          Image: "sha256:cafebabe",
+          RepoDigests: ["ghcr.io/acme/web@sha256:abcd"],
+        };
+      },
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [
+            liveStackTask("oldweb", "shop_web.1", "Running 1 hour ago", "running"),
+            liveStackTask("oldapi", "shop_api.1", "Running 1 hour ago", "running"),
+          ],
+          taskIds: ["oldweb", "oldapi"],
+          liveIds: ["oldweb", "oldapi"],
+          services: [
+            { name: "web", liveIds: ["oldweb"] },
+            { name: "api", liveIds: ["oldapi"] },
+          ],
+        },
+        expectedImage: "ghcr.io/acme/web@sha256:abcd",
+        swarmServices: "web:1,api:1",
+        verification: "service",
+        requireProgress: true,
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(2);
+  });
+
+  it("queries prefixed service names when stack and match lists are empty", async () => {
+    const queried: string[] = [];
+    const client = liveDokployClient({
+      stack: [],
+      match: [],
+      serviceTasks: {
+        shop_web: [liveStackTask("newweb", "shop_web.1", "Running 4 seconds ago", "running")],
+      },
+      onServiceQuery: (appName) => queried.push(appName),
+      inspectFor: (id) => {
+        if (id === "shop_web") {
+          return {
+            Version: { Index: 4 },
+            UpdateStatus: { State: "completed" },
+            Spec: {
+              Mode: { Replicated: { Replicas: 1 } },
+              TaskTemplate: { ContainerSpec: { Image: "ghcr.io/acme/web:2" } },
+            },
+          };
+        }
+        return { status: 404, body: { message: "not found" } };
+      },
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: { containers: [], taskIds: [], liveIds: [], services: [] },
+        expectedImage: "ghcr.io/acme/web:2",
+        swarmServices: "web:1",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+    expect(queried).toContain("shop_web");
+    expect(queried).not.toContain("shop");
+  });
+
+  it("falls back to docker-compose containers when the target is not a Swarm stack", async () => {
+    const client = liveDokployClient({
+      stack: [],
+      match: [],
+      compose: [
+        {
+          containerId: "ctrcompose01",
+          name: "shop-web-1",
+          state: "running",
+          status: "Up 9 seconds",
+        },
+      ],
+      inspectFor: () => ({
+        Config: { Image: "ghcr.io/acme/web:2" },
+        RepoDigests: ["ghcr.io/acme/web@sha256:abcd"],
+      }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: { containers: [], taskIds: [], liveIds: [], services: [] },
+        expectedImage: "ghcr.io/acme/web:2",
+        swarmServices: "web:1",
+        verification: "tasks",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("uses container id changes as progress when service inspect has no Version or UpdateStatus", async () => {
+    const client = liveDokployClient({
+      stack: [liveStackTask("newweb", "shop_web.1", "Running 3 seconds ago", "running")],
+      match: [liveMatchContainer("ctrwebnew001", "shop_web.1.newweb")],
+      inspectFor: (id) => {
+        if (id === "shop_web") {
+          return {
+            Spec: {
+              Mode: { Replicated: { Replicas: 1 } },
+              TaskTemplate: { ContainerSpec: { Image: "ghcr.io/acme/web:2" } },
+            },
+          };
+        }
+        return { Config: { Image: "ghcr.io/acme/web:2" } };
+      },
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [liveStackTask("oldweb", "shop_web.1", "Running 1 hour ago", "running")],
+          taskIds: ["oldweb"],
+          liveIds: ["oldweb"],
+          services: [{ name: "web", liveIds: ["oldweb"] }],
+        },
+        expectedImage: "ghcr.io/acme/web:2",
+        swarmServices: "web:1",
+        verification: "service",
+        requireProgress: true,
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("does not hang when service inspect is a container payload and live containers match expected-image", async () => {
+    const client = liveDokployClient({
+      stack: [liveStackTask("newweb", "shop_web.1", "Running 3 seconds ago", "running")],
+      match: [liveMatchContainer("ctrwebnew001", "shop_web.1.newweb")],
+      inspectFor: () => ({
+        Config: { Image: "ghcr.io/acme/web:2" },
+        Image: "sha256:deadbeef",
+        RepoDigests: ["ghcr.io/acme/web@sha256:abcd"],
+      }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [liveStackTask("oldweb", "shop_web.1", "Running 1 hour ago", "running")],
+          taskIds: ["oldweb"],
+          liveIds: ["oldweb"],
+          services: [{ name: "web", liveIds: ["oldweb"] }],
+        },
+        expectedImage: "ghcr.io/acme/web@sha256:abcd",
+        swarmServices: "web:1",
+        verification: "service",
+        requireProgress: true,
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("caches docker.getConfig by container id across polls", async () => {
+    const inspected: string[] = [];
+    const client = liveDokployClient({
+      stack: [liveStackTask("newweb", "shop_web.1", "Running 3 seconds ago", "running")],
+      match: [liveMatchContainer("ctrwebnew001", "shop_web.1.newweb")],
+      inspectFor: (id) => {
+        inspected.push(id);
+        return {
+          Config: { Image: "ghcr.io/acme/web:2" },
+          RepoDigests: ["ghcr.io/acme/web@sha256:abcd"],
+        };
+      },
+    });
+    await waitForSwarmRollout({
+      client,
+      appName: "shop",
+      previous: { containers: [], taskIds: [], liveIds: [], services: [] },
+      expectedImage: "ghcr.io/acme/web@sha256:abcd",
+      swarmServices: "web:1",
+      verification: "tasks",
+      stableSeconds: 2,
+      timeoutMs: 5_000,
+      pollIntervalMs: 1,
+      clock: steppingClock(1000),
+    });
+    expect(inspected.filter((id) => id === "ctrwebnew001")).toEqual(["ctrwebnew001"]);
+  });
+
+  it("includes a secret-safe diagnostic when the rollout times out", async () => {
+    const client = liveDokployClient({
+      stack: [
+        liveStackTask("oldweb", "shop_web.1", "Shutdown 3 hours ago", "shutdown"),
+        liveStackTask("newweb", "shop_web.1", "Pending 2 seconds ago", "running"),
+      ],
+      match: [],
+      inspectFor: () => ({ status: 404, body: { message: "not found" } }),
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: { containers: [], taskIds: [], liveIds: [], services: [] },
+        expectedImage: "ghcr.io/acme/web:2",
+        swarmServices: "web:1",
+        verification: "service",
+        stableSeconds: 0,
+        timeoutMs: 3,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).rejects.toSatisfy((error: unknown) => {
+      return (
+        error instanceof Error &&
+        "status" in error &&
+        error.status === "timeout" &&
+        /Timed out waiting for Swarm rollout: .*web 0\/1 running.*expected image ghcr.io\/acme\/web:2/.test(error.message)
+      );
+    });
+  });
+
+  it("inspects live running match containers for task verification when list rows have no image", async () => {
+    const inspected: string[] = [];
+    const client = liveDokployClient({
+      stack: [
+        liveStackTask("oldweb", "shop_web.1", "Failed 4 hours ago", "shutdown", "boom"),
+        liveStackTask("newweb", "shop_web.1", "Running 5 seconds ago", "running"),
+      ],
+      match: [liveMatchContainer("ctrwebnew001", "shop_web.1.newweb")],
+      inspectFor: (id) => {
+        inspected.push(id);
+        if (id === "newweb" || id === "oldweb") {
+          return { status: 404, body: { message: "task id is not a container id" } };
+        }
+        return {
+          Config: { Image: "ghcr.io/acme/web:2" },
+          Image: "sha256:deadbeef",
+          RepoDigests: ["ghcr.io/acme/web@sha256:abcd"],
+        };
+      },
+    });
+    await expect(
+      waitForSwarmRollout({
+        client,
+        appName: "shop",
+        previous: {
+          containers: [liveStackTask("oldweb", "shop_web.1", "Failed 4 hours ago", "shutdown", "boom")],
+          taskIds: ["oldweb"],
+          liveIds: [],
+          services: [],
+        },
+        expectedImage: "ghcr.io/acme/web@sha256:abcd",
+        swarmServices: "web:1",
+        verification: "tasks",
+        stableSeconds: 0,
+        timeoutMs: 5_000,
+        pollIntervalMs: 1,
+        clock: advancingClock(),
+      }),
+    ).resolves.toHaveLength(1);
+    expect(inspected).toEqual(["ctrwebnew001"]);
+  });
+});
+
+function liveStackTask(
+  id: string,
+  name: string,
+  currentState: string,
+  state: string,
+  error = "",
+): ContainerRecord {
+  return { containerId: id, name, state, node: "worker-1", currentState, error };
+}
+
+function liveMatchContainer(id: string, name: string): ContainerRecord {
+  return { containerId: id, name, node: "worker-1", state: "running", status: "Up 5 seconds" };
+}
+
+function liveDokployClient(options: {
+  stack: unknown[];
+  match: unknown[];
+  compose?: unknown[];
+  serviceTasks?: Record<string, unknown[]>;
+  inspectFor: (containerId: string) => Record<string, unknown> | { status: number; body: unknown };
+  onServiceQuery?: (appName: string) => void;
+}): DokployClient {
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation((url) => {
+    const href = requestUrl(url);
+    const parsed = new URL(href);
+    if (href.includes("docker.getStackContainersByAppName")) {
+      return Promise.resolve(json(options.stack));
+    }
+    if (href.includes("docker.getContainersByAppNameMatch")) {
+      const appType = parsed.searchParams.get("appType");
+      if (appType === "docker-compose") {
+        return Promise.resolve(json(options.compose ?? []));
+      }
+      return Promise.resolve(json(options.match));
+    }
+    if (href.includes("docker.getServiceContainersByAppName")) {
+      const appName = parsed.searchParams.get("appName") ?? "";
+      options.onServiceQuery?.(appName);
+      return Promise.resolve(json(options.serviceTasks?.[appName] ?? []));
+    }
+    if (href.includes("docker.getConfig")) {
+      const containerId = parsed.searchParams.get("containerId") ?? "";
+      const result = options.inspectFor(containerId);
+      if (isStatusBody(result)) {
+        return Promise.resolve(json(result.body, result.status));
+      }
+      return Promise.resolve(json(result));
+    }
+    return Promise.resolve(json([]));
+  });
+  return new DokployClient({
+    baseUrl: "https://dokploy.example.com",
+    apiKey: "k",
+    requestTimeoutMs: 1000,
+    retries: 0,
+    allowInsecureHttp: false,
+    fetchImpl,
+  });
+}
+
+function steppingClock(step: number) {
+  let current = 0;
+  return {
+    now: () => current,
+    sleep: () => {
+      current += step;
+      return Promise.resolve();
+    },
+  };
+}
 
 function swarmClient(options: {
   tasks: unknown[];

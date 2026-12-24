@@ -25,6 +25,7 @@ const PROCEDURES = [
   "deployment.all",
   "deployment.readLogs",
   "docker.getStackContainersByAppName",
+  "docker.getServiceContainersByAppName",
   "docker.getContainersByAppNameMatch",
   "docker.getConfig",
   "domain.byComposeId",

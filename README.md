@@ -100,7 +100,7 @@ npm run build
 npm test
 ```
 
-`dist/index.js` and `dist/index.js.map` are committed. CI rebuilds them and fails if the committed bundle is stale.
+`dist/index.js`, `dist/index.js.map`, and `dist/package.json` are committed. Each sub-action also commits a local `index.js` entrypoint. CI rebuilds the bundle and fails if the committed `dist/` files are stale.
 
 ## License
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.8
+
+- Remove `runs.env` from every Node sub-action manifest. `runs.env` is valid only for `using: docker`.
+- Add a committed `index.js` entrypoint for each sub-action that sets `DOKPLOY_ACTION` and loads `dist/index.js`.
+- Default each sub-action `action` input to the operation that alias runs.
+- Mark the CommonJS bundle with `dist/package.json` so Node can load `dist/index.js` while the repository uses `"type": "module"`.
+- Validate all eight `action.yml` files against the GitHub Actions `node24` metadata schema.
+
 ## 1.0.7
 
 - Quote action manifest descriptions that contain colons so GitHub Actions can parse every `action.yml`.

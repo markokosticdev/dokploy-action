@@ -1,13 +1,14 @@
 name: Dokploy Deploy & Manage (Compose ensure)
 author: Marko Kostich
-description: Deploy and manage Dokploy projects, Compose/Swarm stacks, applications, databases, domains, backups, and preview environments.
+description: Create a Dokploy Compose service when it is missing, or update the existing service.
 branding:
   icon: upload-cloud
   color: blue
 inputs:
   action:
-    description: Operation to run. Required on the root action; sub-action aliases set this automatically.
+    description: Operation to run. Defaults to compose-ensure for this alias.
     required: false
+    default: compose-ensure
   dokploy-url:
     description: "Base URL of the Dokploy instance, for example https://dokploy.example.com"
     required: true
@@ -486,6 +487,4 @@ outputs:
     description: Redacted JSON result payload
 runs:
   using: node24
-  main: ../../dist/index.js
-  env:
-    DOKPLOY_ACTION: compose-ensure
+  main: index.js

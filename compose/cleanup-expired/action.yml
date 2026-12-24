@@ -9,7 +9,7 @@ inputs:
     description: Operation to run. Required on the root action; sub-action aliases set this automatically.
     required: false
   dokploy-url:
-    description: Base URL of the Dokploy instance, for example https://dokploy.example.com
+    description: "Base URL of the Dokploy instance, for example https://dokploy.example.com"
     required: true
   api-key:
     description: Dokploy API key sent as the x-api-key header
@@ -45,7 +45,7 @@ inputs:
     description: Database service name
     required: false
   database-type:
-    description: Database engine: postgres, mysql, mariadb, mongo, redis, or libsql
+    description: "Database engine: postgres, mysql, mariadb, mongo, redis, or libsql"
     required: false
   domain-id:
     description: Domain ID
@@ -108,7 +108,7 @@ inputs:
     required: false
     default: false
   comment-marker:
-    description: Marker used to upsert the pull request comment. Defaults to dokploy-action:<action>
+    description: "Marker used to upsert the pull request comment. Defaults to dokploy-action:<action>"
     required: false
   github-token:
     description: GitHub token used for pull request comments
@@ -122,7 +122,7 @@ inputs:
     required: false
     default: true
   allow-insecure-http:
-    description: Allow http:// Dokploy URLs
+    description: "Allow http:// Dokploy URLs"
     required: false
     default: false
   verify-swarm-rollout:
@@ -144,7 +144,7 @@ inputs:
     description: Comma-separated subset of swarm-services that must match expected-image. Defaults to all verified services
     required: false
   swarm-services:
-    description: Comma-separated Swarm services to verify, optionally as name:replicas. When :N is omitted, Spec.Mode.Replicated.Replicas is used
+    description: "Comma-separated Swarm services to verify, optionally as name:replicas. When :N is omitted, Spec.Mode.Replicated.Replicas is used"
     required: false
   health-url:
     description: Optional HTTP URL polled after deploy
@@ -259,7 +259,7 @@ inputs:
     required: false
     default: true
   match-by:
-    description: Compose lookup mode: name, app-name, or name-or-app-name
+    description: "Compose lookup mode: name, app-name, or name-or-app-name"
     required: false
     default: name-or-app-name
   match-suffix-pattern:
@@ -434,7 +434,7 @@ inputs:
     description: Basic-auth password
     required: false
   mount-type:
-    description: Mount type: bind, volume, or file
+    description: "Mount type: bind, volume, or file"
     required: false
   mount-path:
     description: Mount path inside the container

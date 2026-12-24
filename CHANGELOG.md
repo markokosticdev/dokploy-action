@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.7
+
+- Quote action manifest descriptions that contain colons so GitHub Actions can parse every `action.yml`.
+- Add a Vitest check that parses every repository YAML file with a strict YAML parser.
+
 ## 1.0.6
 
 - Keep the Swarm progress requirement after a failed snapshot. An unchanged completed service times out unless the same-digest healthy exception applies.
